@@ -295,15 +295,16 @@ class WholePdbPipeline:
         allow_multiple_bonds_per_atom=True,
         include_intra_chain_polymer=True,
     )
-    polymer_polymer_bonds = _without_linear_polymer_backbone_bonds(
-        struct,
-        polymer_polymer_bonds,
-        flatten_non_standard_residues=self._config.flatten_non_standard_residues,
-        of3_weights=self._config.of3_weights,
-    )
     if self._config.openbind0:
       polymer_polymer_bonds = of3_features.keep_fully_atomized_bonds(
           polymer_polymer_bonds
+      )
+    else:
+      polymer_polymer_bonds = _without_linear_polymer_backbone_bonds(
+          struct,
+          polymer_polymer_bonds,
+          flatten_non_standard_residues=self._config.flatten_non_standard_residues,
+          of3_weights=self._config.of3_weights,
       )
 
     # Clean structure.
