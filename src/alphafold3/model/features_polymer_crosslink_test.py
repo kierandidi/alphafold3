@@ -373,3 +373,29 @@ def test_full_pipeline_still_removes_bad_polymer_ligand_bond():
       batch.polymer_ligand_bond_info.tokens_to_polymer_ligand_bonds.gather_mask
   )
   assert not gather_mask.all(axis=1).any()
+
+
+@pytest.mark.parametrize(
+    ('ptms', 'expected'),
+    [((), []), ((('SEP', 1),), []), ((('SEP', 1), ('TPO', 2)), [['C', 'N']])],
+)
+def test_openbind_keeps_backbone_bonds_between_atomized_residues(ptms, expected):
+  fold_input = folding_input.Input(
+      name='modified_backbone',
+      chains=(folding_input.ProteinChain(
+          id='A', sequence='ST', ptms=ptms,
+          paired_msa='', unpaired_msa='>query\nST\n', templates=(),
+      ),),
+      rng_seeds=(1,),
+      bonded_atom_pairs=((('A', 1, 'C'), ('A', 2, 'N')),),
+  )
+  batch = featurisation.featurise_input(
+      fold_input=fold_input, ccd=chemical_components.Ccd(), buckets=(32,),
+      verbose=False, of3_weights=True, openbind0=True,
+  )[0]
+  gather = features.LigandLigandBondInfo.from_data_dict(batch).tokens_to_ligand_ligand_bonds
+  layout = features.ConvertModelOutput.from_data_dict(batch).token_atoms_layout
+  pairs = gather.gather_idxs[gather.gather_mask.all(axis=1)]
+  residues = layout.res_id[pairs, 0]
+  between_residues = pairs[residues[:, 0] != residues[:, 1]]
+  assert layout.atom_name[between_residues, 0].tolist() == expected
