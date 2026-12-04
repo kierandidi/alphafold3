@@ -17,6 +17,9 @@ from biotite.structure.io.pdbx import CIFFile
 
 from alphafold3.common.annotated_cif import annotated_cif_to_input
 from alphafold3.common import folding_input
+from alphafold3 import structure
+from alphafold3.constants import atom_types, mmcif_names
+from alphafold3.data import templates
 from alphafold3.model.pipeline import of3_templates
 
 
@@ -67,7 +70,7 @@ def test_sparse_template_msa_and_seed_reach_native_input(
     assert result.rng_seeds == (7,)
     assert list(result.residue_numbering["A"]) == [3, 6, 9]
     (template,) = chain.templates
-    assert template.query_to_template_map == {0: 0, 2: 1}
+    assert template.query_to_template_map == {0: 0, 2: 2}
     sites = CIFFile.read(io.StringIO(template.mmcif)).block["atom_site"]
     observed = np.column_stack(
         [sites[f"Cartn_{axis}"].as_array(float) for axis in "xyz"]
@@ -107,6 +110,58 @@ def test_prepared_snapshot_preserves_unresolved_atoms(annotated_input, tmp_path)
     assert np.isnan(atoms.coord[missing]).all()
     assert result.protein_chains[0].sequence == "AA"
     assert list(result.residue_numbering["A"]) == [3, 9]
+
+
+@pytest.mark.parametrize("selected_residues", [(3, 6), (6,), (3, 9)])
+def test_sparse_template_mask_survives_openbind_alignment(tmp_path, selected_residues):
+    residues = []
+    for res_id in (3, 6, 9):
+        atoms = residue("ALA")
+        atoms = atoms[np.isin(atoms.atom_name, ("N", "CA", "C", "CB"))]
+        atoms.chain_id[:] = "A"
+        atoms.res_id[:] = res_id
+        atoms.coord += res_id * 5
+        residues.append(atoms)
+    atoms = concatenate(residues)
+    selected = np.isin(atoms.res_id, selected_residues)
+    path = tmp_path / "sparse.cif"
+    to_cif_file(
+        atoms,
+        path,
+        config=CIFWriteConfig(
+            id="sparse",
+            include_entity_categories=True,
+            extra_categories={
+                "condition_coordinate_1_atom": {
+                    "idx0": np.flatnonzero(selected),
+                    **{f"val{i}": atoms.coord[selected, i] for i in range(3)},
+                }
+            },
+        ),
+    )
+    fold_input = of3_templates.apply(annotated_cif_to_input(path, openbind0=True))
+    (template,) = fold_input.protein_chains[0].templates
+    parsed = structure.from_mmcif(template.mmcif)
+    features = templates.get_polymer_features(
+        chain=parsed,
+        chain_poly_type=mmcif_names.PROTEIN_CHAIN,
+        query_sequence_length=3,
+        query_to_hit_mapping=template.query_to_template_map,
+    )
+    observed = {}
+    for query, slot in zip(*np.where(features["template_all_atom_masks"])):
+        observed[((3, 6, 9)[query], atom_types.ATOM37[slot])] = features[
+            "template_all_atom_positions"
+        ][query, slot]
+    expected = {
+        (int(r), str(n)): xyz
+        for r, n, xyz in zip(
+            atoms.res_id[selected], atoms.atom_name[selected], atoms.coord[selected]
+        )
+    }
+    assert observed.keys() == expected.keys()
+    for key in expected:
+        np.testing.assert_allclose(observed[key], expected[key], atol=0.001)
 
 
 def test_glycan_linked_asn_keeps_template_identity_and_selection(tmp_path):
