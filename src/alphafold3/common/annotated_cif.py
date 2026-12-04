@@ -212,11 +212,9 @@ def _build_af3_template_dict(
 
         query_indices = np.where(residue_is_templated_any)[0].tolist()
         template_atoms = chain_atoms[chain_template_mask].copy()
-        targets = template_atoms.get_annotation("condition_coordinate_1_atom")
-        conditioned = np.isfinite(targets).all(axis=1)
-        if not np.isfinite(targets[conditioned]).all():
-            raise ValueError("Coordinate template targets must be finite per atom")
-        template_atoms.coord[conditioned] = targets[conditioned]
+        template_atoms.coord[:] = template_atoms.get_annotation(
+            "condition_coordinate_1_atom"
+        )
         config = CIFWriteConfig(
             id=f"template_chain_{chain_id}",
             extra_categories={
