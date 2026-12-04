@@ -793,6 +793,50 @@ class InputTest(parameterized.TestCase):
     )
     self.assertEqual(round_trip, fold_input)
 
+  @parameterized.parameters((10, 20), (2, 1), (1, 2))
+  def test_to_json_maps_authored_bonds_to_sequence_positions(self, *numbering):
+    fold_input = folding_input.Input(
+        name='cropped_bond',
+        chains=(
+            folding_input.ProteinChain(id='A', sequence='AS', ptms=()),
+            folding_input.Ligand(id='B', ccd_ids=('NAG',)),
+        ),
+        rng_seeds=(1,),
+        residue_numbering={'A': numbering},
+        bonded_atom_pairs=((('A', numbering[1], 'OG'), ('B', 1, 'C1')),),
+    )
+    round_trip = folding_input.Input.from_json(fold_input.to_json())
+    self.assertEqual(
+        round_trip.bonded_atom_pairs, ((('A', 2, 'OG'), ('B', 1, 'C1')),)
+    )
+    self.assertIsNone(round_trip.residue_numbering)
+    # Inference on the JSON uses contiguous numbering but the same chemistry.
+    struct = round_trip.to_structure(ccd=chemical_components.Ccd())
+    self.assertTrue(np.any(
+        (struct.chain_id == 'A') & (struct.res_id == 2)
+        & (struct.res_name == 'SER') & (struct.atom_name == 'OG')
+    ))
+    # Serialization must leave the CIF-derived input's authored IDs unchanged.
+    self.assertEqual(fold_input.bonded_atom_pairs[0][0][1], numbering[1])
+    self.assertEqual(fold_input.residue_numbering['A'], numbering)
+
+  def test_to_json_maps_both_polymer_bond_endpoints(self):
+    fold_input = folding_input.Input(
+        name='cropped_disulfide',
+        chains=(
+            folding_input.ProteinChain(id='A', sequence='AC', ptms=()),
+            folding_input.ProteinChain(id='B', sequence='CA', ptms=()),
+        ),
+        rng_seeds=(1,),
+        residue_numbering={'A': (4, 9), 'B': (15, 18)},
+        bonded_atom_pairs=((('A', 9, 'SG'), ('B', 15, 'SG')),),
+    )
+    round_trip = folding_input.Input.from_json(fold_input.to_json())
+    self.assertEqual(
+        round_trip.bonded_atom_pairs, ((('A', 2, 'SG'), ('B', 1, 'SG')),)
+    )
+    round_trip.to_structure(ccd=chemical_components.Ccd())
+
   def test_from_json_some_chain_ids_given(self):
     test_json = data.Data(resources.ROOT / 'common/test_data/').load(
         'alphafold_input.json'
