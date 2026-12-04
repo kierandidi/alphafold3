@@ -179,7 +179,7 @@ def _build_af3_template_dict(
     """Build AF3 templates using the selection resolved before residue and chain renaming.
 
     Args:
-        atom_array: Prepared structure with finite coordinates.
+        atom_array: Original structure with finite coordinates, before model aliases.
         template_mask: Boolean selection aligned to ``atom_array`` after filtering.
 
     Returns:
@@ -215,6 +215,10 @@ def _build_af3_template_dict(
         template_atoms.coord[:] = template_atoms.get_annotation(
             "condition_coordinate_1_atom"
         )
+        template_atoms.set_annotation("occupancy", np.ones(len(template_atoms)))
+        template_atoms.set_annotation("b_factor", np.zeros(len(template_atoms)))
+        if "entity_id" in template_atoms.get_annotation_categories():
+            template_atoms.del_annotation("entity_id")
         config = CIFWriteConfig(
             id=f"template_chain_{chain_id}",
             extra_categories={
@@ -437,6 +441,13 @@ def annotated_cif_to_input(
             ref = path.parent / column.as_item()
             with (gzip.open if ref.suffix == ".gz" else open)(ref, "rt") as handle:
                 msas[chain] = handle.read()
+    # Template chemistry belongs to the supplied structure. Model-only aliases
+    # (e.g. a glycan-linked ASN) must not turn a standard template residue into UNK.
+    template_atoms = atoms[np.isfinite(atoms.coord).all(axis=1)]
+    selected = np.isfinite(
+        template_atoms.get_annotation("condition_coordinate_1_atom")
+    ).all(axis=1)
+    templates = _build_af3_template_dict(template_atoms, selected)
     atoms = _rename_residues_for_af3(atoms)
     if openbind0:
         atoms = _atomize_ligand_bonded_residues(atoms)
@@ -453,9 +464,6 @@ def annotated_cif_to_input(
     atoms.set_annotation("b_factor", np.zeros(len(atoms)))
     if "entity_id" in atoms.get_annotation_categories():
         atoms.del_annotation("entity_id")
-    selected = np.isfinite(atoms.get_annotation("condition_coordinate_1_atom")).all(
-        axis=1
-    )
     return build_fold_input_from_cif(
         cif_string=to_cif_file(
             atoms.copy(), config=CIFWriteConfig(id=name or path.stem)
@@ -463,7 +471,7 @@ def annotated_cif_to_input(
         cif_name=name or path.stem,
         paired_msa=None,
         unpaired_msa=msas,
-        template=_build_af3_template_dict(atoms, selected),
+        template=templates,
         user_ccd=_build_user_ccd_string(atoms),
         rng_seeds=rng_seeds,
     )

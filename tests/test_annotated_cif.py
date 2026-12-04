@@ -11,11 +11,13 @@ pytest.importorskip("atomworks")
 from atomworks.io import parse
 from atomworks.io.config import ParseConfig
 from atomworks.io.utils.io_utils import CIFWriteConfig, to_cif_file
-from biotite.structure import concatenate
+from biotite.structure import BondType, concatenate
 from biotite.structure.info import residue
 from biotite.structure.io.pdbx import CIFFile
 
 from alphafold3.common.annotated_cif import annotated_cif_to_input
+from alphafold3.common import folding_input
+from alphafold3.model.pipeline import of3_templates
 
 
 @pytest.fixture
@@ -105,3 +107,125 @@ def test_prepared_snapshot_preserves_unresolved_atoms(annotated_input, tmp_path)
     assert np.isnan(atoms.coord[missing]).all()
     assert result.protein_chains[0].sequence == "AA"
     assert list(result.residue_numbering["A"]) == [3, 9]
+
+
+def test_glycan_linked_asn_keeps_template_identity_and_selection(tmp_path):
+    residues = []
+    for code, chain_id, res_id in (
+        ("ALA", "A", 135),
+        ("ASN", "A", 143),
+        ("NAG", "B", 1),
+    ):
+        atoms = residue(code)
+        atoms = atoms[(atoms.element != "H") & (atoms.atom_name != "OXT")]
+        atoms.chain_id[:] = chain_id
+        atoms.res_id[:] = res_id
+        atoms.coord += len(residues) * 5
+        residues.append(atoms)
+    atoms = concatenate(residues)
+    asn_nd2 = np.flatnonzero((atoms.res_name == "ASN") & (atoms.atom_name == "ND2"))[0]
+    nag_c1 = np.flatnonzero((atoms.res_name == "NAG") & (atoms.atom_name == "C1"))[0]
+    atoms.bonds.add_bond(asn_nd2, nag_c1, BondType.SINGLE)
+    selected = (atoms.chain_id == "A") & (atoms.atom_name != "O")
+    targets = atoms.coord[selected] + [13, -4, 2]
+    path, prepared = tmp_path / "glycan.cif", tmp_path / "prepared.cif"
+    to_cif_file(
+        atoms,
+        path,
+        config=CIFWriteConfig(
+            id="glycan",
+            include_entity_categories=True,
+            extra_categories={
+                "condition_coordinate_1_atom": {
+                    "idx0": np.flatnonzero(selected),
+                    **{f"val{i}": targets[:, i] for i in range(3)},
+                }
+            },
+        ),
+    )
+    result = annotated_cif_to_input(path, openbind0=True, prepared_path=prepared)
+    (chain,) = result.protein_chains
+    assert list(result.residue_numbering["A"]) == [135, 143]
+    assert chain.ptms[0][0].startswith("L:")  # Model atomization is retained.
+    assert (("A", 143, "ND2"), ("B", 1, "C1")) in result.bonded_atom_pairs
+    (template,) = chain.templates
+    sites = CIFFile.read(io.StringIO(template.mmcif)).block["atom_site"]
+    np.testing.assert_array_equal(
+        sites["label_comp_id"].as_array(str), atoms.res_name[selected]
+    )
+    np.testing.assert_array_equal(
+        sites["label_atom_id"].as_array(str), atoms.atom_name[selected]
+    )
+    observed = np.column_stack(
+        [sites[f"Cartn_{axis}"].as_array(float) for axis in "xyz"]
+    )
+    np.testing.assert_allclose(observed, targets, atol=0.001)
+    prepared_sites = CIFFile.read(prepared).block["atom_site"]
+    assert "ASN" not in prepared_sites["label_comp_id"].as_array(str)
+
+
+@pytest.mark.parametrize("numbering", [None, (135, 143), (2, 143)])
+@pytest.mark.parametrize("missing_cb", [False, True])
+def test_modified_template_uses_residue_ids_without_changing_other_masks(
+    numbering, missing_cb
+):
+    residues = []
+    for i, code in enumerate(("ALA", "SEP"), 1):
+        atoms = residue(code)
+        names = (
+            ["N", "CA", "C"] if missing_cb and code == "SEP" else ["N", "CA", "C", "CB"]
+        )
+        atoms = atoms[np.isin(atoms.atom_name, names)]
+        atoms.chain_id[:] = "A"
+        atoms.res_id[:] = i
+        atoms.coord += i * 5
+        atoms.set_annotation("occupancy", np.ones(len(atoms)))
+        atoms.set_annotation("b_factor", np.zeros(len(atoms)))
+        residues.append(atoms)
+    template = folding_input.Template(
+        mmcif=to_cif_file(concatenate(residues), config=CIFWriteConfig(id="modified")),
+        query_to_template_map={0: 0, 1: 1},
+    )
+    fold_input = folding_input.Input(
+        name="modified",
+        rng_seeds=(1,),
+        chains=(
+            folding_input.Ligand(id="B", ccd_ids=("NAG",)),
+            folding_input.ProteinChain(
+                id="A", sequence="AS", ptms=(), templates=(template,)
+            ),
+        ),
+        residue_numbering=None if numbering is None else {"A": numbering},
+    )
+    r0, r1 = numbering or (1, 2)
+    batch = {
+        "asym_id": np.array([2, 2, 2, 2, 1, 0]),
+        "residue_index": np.array([r0, r1, r1, 99, r1, 0]),
+        "template_aatype": np.zeros((2, 6), dtype=np.int32),
+        "template_atom_positions": np.full((2, 6, 24, 3), -7, dtype=np.float32),
+        "template_atom_mask": np.ones((2, 6, 24), dtype=bool),
+    }
+    original = {key: value.copy() for key, value in batch.items()}
+    of3_templates.unknown_restype_templates(batch, fold_input)
+    for key in ("template_aatype", "template_atom_positions", "template_atom_mask"):
+        np.testing.assert_array_equal(
+            batch[key][0, [0, 3, 4, 5]], original[key][0, [0, 3, 4, 5]]
+        )
+        np.testing.assert_array_equal(batch[key][1], original[key][1])
+        assert batch[key].dtype == original[key].dtype
+    for token in (1, 2):  # Every atomized token of the modified residue.
+        assert batch["template_aatype"][0, token] == (21 if missing_cb else 20)
+        expected_mask = np.zeros(24, dtype=bool)
+        if not missing_cb:
+            expected_mask[[0, 1, 2, 4]] = True
+            for slot, name in zip((0, 1, 2, 4), ("N", "CA", "C", "CB")):
+                expected = residues[1].coord[residues[1].atom_name == name][0]
+                np.testing.assert_allclose(
+                    batch["template_atom_positions"][0, token, slot],
+                    expected,
+                    atol=0.001,
+                )
+        np.testing.assert_array_equal(
+            batch["template_atom_mask"][0, token], expected_mask
+        )
+        assert not batch["template_atom_positions"][0, token, ~expected_mask].any()

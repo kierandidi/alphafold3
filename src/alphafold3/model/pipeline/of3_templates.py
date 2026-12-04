@@ -77,6 +77,7 @@ def unknown_restype_templates(batch, fold_input):
   for ci, chain in enumerate(fold_input.chains):
     if not isinstance(chain, fi.ProteinChain) or not chain.templates:
       continue
+    numbering = (fold_input.residue_numbering or {}).get(chain.id)
     for k, t in enumerate(chain.templates[:aatype.shape[0]]):
       struc = structure.from_mmcif(t.mmcif, fix_mse_residues=False, fix_arginines=False, include_bonds=False,
                                    include_water=False, include_other=True).filter_to_entity_type(protein=True)
@@ -85,7 +86,10 @@ def unknown_restype_templates(batch, fold_input):
       for q, j in t.query_to_template_map.items():
         if j >= len(names) or names[j] in _STANDARD_AA:
           continue
-        tok = np.nonzero((asym == ci + 1) & (resi == q + 1))[0]
+        # Template maps use sequence ordinals; token features retain the input's
+        # residue IDs, which need not start at 1 or be contiguous after cropping.
+        res_id = numbering[q] if numbering is not None else q + 1
+        tok = np.nonzero((asym == ci + 1) & (resi == res_id))[0]
         have = arrays.atom_mask[j][atom37] > 0
         pos[k, tok] = 0
         mask[k, tok] = 0
