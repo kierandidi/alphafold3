@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from alphafold3 import structure as structure_lib
 from alphafold3.common import folding_input
 from alphafold3.constants import chemical_components
 from alphafold3.constants import mmcif_names
@@ -8,6 +9,7 @@ from alphafold3.data import featurisation
 from alphafold3.model import features
 from alphafold3.model.atom_layout import atom_layout
 from alphafold3.model.pipeline import pipeline
+from alphafold3.model.pipeline import structure_cleaning
 
 
 def _layout(atom_name, res_id, *, chain_type=None):
@@ -262,7 +264,9 @@ def test_full_pipeline_embeds_explicit_polymer_macrocycle(sequence, bond_atoms):
   np.testing.assert_array_equal(gather_idxs[valid[0]], [0, len(sequence) - 1])
 
 
-@pytest.mark.parametrize('of3_weights', [False, True])
+@pytest.mark.parametrize(
+    ('of3_weights', 'openbind0'), [(False, False), (True, False), (True, True)]
+)
 @pytest.mark.parametrize(
     ('sequence', 'bond_atoms', 'bond_type'),
     [
@@ -271,7 +275,7 @@ def test_full_pipeline_embeds_explicit_polymer_macrocycle(sequence, bond_atoms):
     ],
 )
 def test_full_pipeline_keeps_explicit_bond_with_unclosed_input_coordinates(
-    sequence, bond_atoms, bond_type, of3_weights
+    sequence, bond_atoms, bond_type, of3_weights, openbind0
 ):
   chain = folding_input.ProteinChain(
       id='A',
@@ -286,9 +290,10 @@ def test_full_pipeline_keeps_explicit_bond_with_unclosed_input_coordinates(
       chains=(chain,),
       rng_seeds=(1,),
       bonded_atom_pairs=((
-          ('A', 1, bond_atoms[0]),
-          ('A', len(sequence), bond_atoms[1]),
+          ('A', 10, bond_atoms[0]),
+          ('A', 70, bond_atoms[1]),
       ),),
+      residue_numbering={'A': (10, 20, 30, 40, 50, 60, 70)},
   )
   ccd = chemical_components.Ccd()
   structure = fold_input.to_structure(ccd)
@@ -299,7 +304,7 @@ def test_full_pipeline_keeps_explicit_bond_with_unclosed_input_coordinates(
   )
   endpoint = np.flatnonzero(
       (structure.chain_id == 'A')
-      & (structure.res_id == len(sequence))
+      & (structure.res_id == 70)
       & (structure.atom_name == bond_atoms[1])
   )
   assert len(endpoint) == 1
@@ -309,7 +314,7 @@ def test_full_pipeline_keeps_explicit_bond_with_unclosed_input_coordinates(
 
   batch = pipeline.WholePdbPipeline(
       config=pipeline.WholePdbPipeline.Config(
-          buckets=[16], of3_weights=of3_weights
+          buckets=[16], of3_weights=of3_weights, openbind0=openbind0
       )
   ).process_structure(
       structure,
@@ -325,8 +330,20 @@ def test_full_pipeline_keeps_explicit_bond_with_unclosed_input_coordinates(
   gather_mask = gather.gather_mask
   gather_idxs = gather.gather_idxs
   valid = np.flatnonzero(gather_mask.all(axis=1))
-  assert len(valid) == 1
-  np.testing.assert_array_equal(gather_idxs[valid[0]], [0, len(sequence) - 1])
+  if openbind0:
+    # Standard residues remain excluded by OpenBind's both-atomized policy.
+    assert len(valid) == 0
+  else:
+    assert len(valid) == 1
+    np.testing.assert_array_equal(gather_idxs[valid[0]], [0, len(sequence) - 1])
+
+  output = batch.convert_model_output.empty_output_struc
+  reread = structure_lib.from_mmcif(output.to_mmcif(), include_bonds=True)
+  for observed in (output, reread):
+    (bond,) = observed.iter_bonds()
+    assert bond.bond_info['type'] == bond_type
+    assert (bond.from_atom['res_id'], bond.dest_atom['res_id']) == (10, 70)
+    assert (bond.from_atom['atom_name'], bond.dest_atom['atom_name']) == bond_atoms
 
 
 def test_full_pipeline_still_removes_bad_polymer_ligand_bond():
@@ -373,6 +390,44 @@ def test_full_pipeline_still_removes_bad_polymer_ligand_bond():
       batch.polymer_ligand_bond_info.tokens_to_polymer_ligand_bonds.gather_mask
   )
   assert not gather_mask.all(axis=1).any()
+
+
+@pytest.mark.parametrize('keep_chains', [('B', 'A'), ('A',)])
+def test_output_polymer_bonds_match_surviving_atoms(keep_chains):
+  ccd = chemical_components.Ccd()
+  source = folding_input.Input(
+      name='interchain_disulfide',
+      chains=tuple(
+          folding_input.ProteinChain(id=chain, sequence='C', ptms=())
+          for chain in ('A', 'B')
+      ) + (folding_input.Ligand(id='L', ccd_ids=('ZN',)),),
+      rng_seeds=(1,),
+      residue_numbering={'A': (10,), 'B': (70,)},
+      bonded_atom_pairs=(
+          (('A', 10, 'SG'), ('B', 70, 'SG')),
+          (('A', 10, 'N'), ('B', 70, 'N')),
+          (('A', 10, 'SG'), ('L', 1, 'ZN')),
+      ),
+  ).to_structure(ccd)
+  source = source.copy_and_update(bonds=source.bonds.copy_and_update(
+      type=np.asarray(['disulf', 'hydrog', 'covale'], dtype=object),
+      role=np.asarray(['crosslink', '?', '?'], dtype=object),
+  ))
+  selected = source.filter(chain_id=keep_chains).reorder_chains(keep_chains)
+  output, _ = structure_cleaning.create_empty_output_struc_and_layout(
+      selected, ccd, polymer_bond_source=source
+  )
+  reread = structure_lib.from_mmcif(output.to_mmcif(), include_bonds=True)
+  for observed in (output, reread):
+    if len(keep_chains) == 1:
+      assert observed.bonds.size == 0
+    else:
+      (bond,) = observed.iter_bonds()
+      assert bond.bond_info['type'] == 'disulf'
+      assert bond.bond_info['role'] == 'crosslink'
+      assert (bond.from_atom['chain_id'], bond.dest_atom['chain_id']) == ('A', 'B')
+      assert (bond.from_atom['res_id'], bond.dest_atom['res_id']) == (10, 70)
+      assert (bond.from_atom['atom_name'], bond.dest_atom['atom_name']) == ('SG', 'SG')
 
 
 @pytest.mark.parametrize(
