@@ -26,7 +26,7 @@ from atomworks.io.utils.annotator import ensure_annotations
 from atomworks.io.utils.bonds import hash_atom_array
 from atomworks.io.utils.io_utils import CIFWriteConfig, _to_cif_or_bcif, to_cif_file
 from biotite.structure import AtomArray
-from biotite.structure.io.pdbx import CIFFile
+from biotite.structure.io.pdbx import CIFCategory, CIFFile
 from biotite.structure.residues import apply_residue_wise, residue_iter
 
 from alphafold3.common import folding_input
@@ -179,7 +179,7 @@ def _build_af3_template_dict(
     """Build AF3 templates using the selection resolved before residue and chain renaming.
 
     Args:
-        atom_array: Prepared structure with finite coordinates.
+        atom_array: Original structure before model aliases; selected targets must be finite.
         template_mask: Boolean selection aligned to ``atom_array`` after filtering.
 
     Returns:
@@ -211,22 +211,39 @@ def _build_af3_template_dict(
         )
 
         query_indices = np.where(residue_is_templated_any)[0].tolist()
-        template_atoms = chain_atoms[chain_template_mask].copy()
-        template_atoms.coord[:] = template_atoms.get_annotation(
+        template_atoms = chain_atoms.copy()
+        template_atoms.coord[chain_template_mask] = template_atoms.get_annotation(
             "condition_coordinate_1_atom"
-        )
+        )[chain_template_mask]
+        # Keep the complete sequence for OpenBind's whole-chain realignment;
+        # a repeated sparse fragment can otherwise align to a different residue.
+        # Only selected atoms are written below, so unselected coordinates never
+        # become template evidence. Templates do not consume covalent bonds.
+        template_atoms.bonds = None
+        template_atoms.set_annotation("occupancy", np.ones(len(template_atoms)))
+        template_atoms.set_annotation("b_factor", np.zeros(len(template_atoms)))
+        if "entity_id" in template_atoms.get_annotation_categories():
+            template_atoms.del_annotation("entity_id")
         config = CIFWriteConfig(
             id=f"template_chain_{chain_id}",
+            include_entity_categories=True,
+            save_standard_annotations=False,
             extra_categories={
                 "pdbx_audit_revision_history": {
                     "revision_date": date.today().isoformat()
                 }
             },
         )
+        cif = CIFFile.read(io.StringIO(to_cif_file(template_atoms, config=config)))
+        sites = cif.block["atom_site"]
+        selected_rows = chain_template_mask[sites["atom_array_index"].as_array(int)]
+        cif.block["atom_site"] = CIFCategory(
+            {key: column.as_array()[selected_rows] for key, column in sites.items()}
+        )
         template_dict[chain_id] = {
-            "mmcif": to_cif_file(template_atoms, config=config),
+            "mmcif": cif.serialize(),
             "query_indices": query_indices,
-            "template_indices": list(range(len(query_indices))),
+            "template_indices": query_indices,
         }
     return template_dict or None
 
@@ -437,6 +454,22 @@ def annotated_cif_to_input(
             ref = path.parent / column.as_item()
             with (gzip.open if ref.suffix == ".gz" else open)(ref, "rt") as handle:
                 msas[chain] = handle.read()
+    # Template chemistry belongs to the supplied structure. Model-only aliases
+    # (e.g. a glycan-linked ASN) must not turn a standard template residue into UNK.
+    resolved = np.isfinite(atoms.coord).all(axis=1)
+    selected = np.isfinite(targets).all(axis=1)
+    bounds = struc.get_residue_starts(atoms, add_exclusive_stop=True)
+    retained = np.repeat(np.logical_or.reduceat(resolved, bounds[:-1]), np.diff(bounds))
+    if np.any(selected & ~retained):
+        raise ValueError(
+            "Coordinate targets refer to fully unresolved residues excluded from model input"
+        )
+    # Saved target coordinates do not require live coordinates for the same atom.
+    template_atoms = atoms[resolved | selected]
+    selected = np.isfinite(
+        template_atoms.get_annotation("condition_coordinate_1_atom")
+    ).all(axis=1)
+    templates = _build_af3_template_dict(template_atoms, selected)
     atoms = _rename_residues_for_af3(atoms)
     if openbind0:
         atoms = _atomize_ligand_bonded_residues(atoms)
@@ -453,9 +486,6 @@ def annotated_cif_to_input(
     atoms.set_annotation("b_factor", np.zeros(len(atoms)))
     if "entity_id" in atoms.get_annotation_categories():
         atoms.del_annotation("entity_id")
-    selected = np.isfinite(atoms.get_annotation("condition_coordinate_1_atom")).all(
-        axis=1
-    )
     return build_fold_input_from_cif(
         cif_string=to_cif_file(
             atoms.copy(), config=CIFWriteConfig(id=name or path.stem)
@@ -463,7 +493,7 @@ def annotated_cif_to_input(
         cif_name=name or path.stem,
         paired_msa=None,
         unpaired_msa=msas,
-        template=_build_af3_template_dict(atoms, selected),
+        template=templates,
         user_ccd=_build_user_ccd_string(atoms),
         rng_seeds=rng_seeds,
     )
