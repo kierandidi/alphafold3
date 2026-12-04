@@ -8,13 +8,14 @@ import numpy as np
 import pytest
 
 pytest.importorskip("atomworks")
-from alphafold3.common.annotated_cif import annotated_cif_to_input
 from atomworks.io import parse
 from atomworks.io.config import ParseConfig
 from atomworks.io.utils.io_utils import CIFWriteConfig, to_cif_file
 from biotite.structure import concatenate
 from biotite.structure.info import residue
 from biotite.structure.io.pdbx import CIFFile
+
+from alphafold3.common.annotated_cif import annotated_cif_to_input
 
 
 @pytest.fixture
@@ -62,6 +63,7 @@ def test_sparse_template_msa_and_seed_reach_native_input(
     assert chain.sequence == "AGA"
     assert chain.unpaired_msa == ">query\nAGA\n"
     assert result.rng_seeds == (7,)
+    assert list(result.residue_numbering["A"]) == [3, 6, 9]
     (template,) = chain.templates
     assert template.query_to_template_map == {0: 0, 2: 1}
     sites = CIFFile.read(io.StringIO(template.mmcif)).block["atom_site"]
@@ -102,3 +104,4 @@ def test_prepared_snapshot_preserves_unresolved_atoms(annotated_input, tmp_path)
     np.testing.assert_array_equal(atoms.res_id, sites["auth_seq_id"].as_array(int))
     assert np.isnan(atoms.coord[missing]).all()
     assert result.protein_chains[0].sequence == "AA"
+    assert list(result.residue_numbering["A"]) == [3, 9]
