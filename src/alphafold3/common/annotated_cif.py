@@ -1,0 +1,471 @@
+"""Translate a normalized annotated CIF into AF3 or OpenBind input.
+
+Uses AtomWorks I/O, without importing RFD4, Torch, or a model runner. Both weight
+families use this adapter; OpenBind retains its atomized-residue input policy.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import gzip
+import io
+import os
+import re
+from collections.abc import Sequence
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import biotite.structure as struc
+import numpy as np
+from atomworks.constants import STANDARD_AA
+from atomworks.enums import ChainType
+from atomworks.io.config import ParseConfig
+from atomworks.io.parser import parse
+from atomworks.io.utils.annotator import ensure_annotations
+from atomworks.io.utils.bonds import hash_atom_array
+from atomworks.io.utils.io_utils import CIFWriteConfig, _to_cif_or_bcif, to_cif_file
+from biotite.structure import AtomArray
+from biotite.structure.io.pdbx import CIFFile
+from biotite.structure.residues import apply_residue_wise, residue_iter
+
+from alphafold3.common import folding_input
+from alphafold3.constants import chemical_components
+
+_ATOMIZED_CODE_FORMAT = "L:{index}"
+_CHEM_COMP_BOND_EMPTY_LOOP = (
+    "loop_\n"
+    "_chem_comp_bond.atom_id_1\n"
+    "_chem_comp_bond.atom_id_2\n"
+    "_chem_comp_bond.value_order\n"
+    "_chem_comp_bond.pdbx_aromatic_flag\n"
+)
+
+
+def _inject_empty_chem_comp_bond(cif_str: str) -> str:
+    """Inject an empty _chem_comp_bond loop into any CIF block that lacks one."""
+
+    def _process_block(block: str) -> str:
+        if "_chem_comp_bond.atom_id_1" in block:
+            return block
+        stripped = block.rstrip()
+        if stripped.endswith("#"):
+            return stripped[:-1] + _CHEM_COMP_BOND_EMPTY_LOOP + "#\n"
+        return stripped + "\n" + _CHEM_COMP_BOND_EMPTY_LOOP
+
+    parts = re.split(r"(?=^data_)", cif_str, flags=re.MULTILINE)
+    return "".join(_process_block(p) if p.startswith("data_") else p for p in parts)
+
+
+def _rename_residues_for_af3(atom_array: AtomArray) -> AtomArray:
+    """Preserve waters, UNL and protein-linked modifiers via observed-atom custom CCDs."""
+    renamed = atom_array.copy()
+    ensure_annotations(renamed, "is_polymer", "is_standard_aa")
+    residue_starts = struc.get_residue_starts(renamed, add_exclusive_stop=True)
+    atom_to_residue = np.repeat(
+        np.arange(len(residue_starts) - 1), np.diff(residue_starts)
+    )
+
+    # AF3 drops water chains in both from_mmcif and cleaning, and all-UNL chains in cleaning.
+    # Custom non-CCD residue names bypass those filters.
+    water_mask = struc.filter_solvent(renamed)
+    filtered_mask = water_mask | (renamed.res_name == "UNL")
+    modifier_residues = set(atom_to_residue[filtered_mask].tolist())
+    if "chain_type" in renamed.get_annotation_categories():
+        renamed.chain_type[water_mask] = ChainType.NON_POLYMER
+    bonds = renamed.bonds.as_array()[:, :2] if renamed.bonds is not None else []
+    for atom_i, atom_j in bonds:
+        atom_i, atom_j = int(atom_i), int(atom_j)
+        if atom_to_residue[atom_i] == atom_to_residue[atom_j]:
+            continue
+        for polymer_atom, modifier_atom in ((atom_i, atom_j), (atom_j, atom_i)):
+            if (
+                renamed.is_polymer[polymer_atom]
+                and renamed.is_standard_aa[polymer_atom]
+                and not renamed.is_polymer[modifier_atom]
+            ):
+                modifier_residues.add(int(atom_to_residue[modifier_atom]))
+                break
+
+    if not modifier_residues:
+        return atom_array
+    if renamed.bonds is None:
+        renamed.bonds = struc.BondList(len(renamed))
+
+    res_names = np.asarray(renamed.res_name).astype(object)
+    existing_codes = set(np.unique(renamed.res_name).astype(str).tolist())
+    code_by_graph: dict[str, str] = {}
+    graph_annotations = ("element", "atom_name")
+    if "charge" in renamed.get_annotation_categories():
+        graph_annotations += ("charge",)
+    next_index = 0
+    for residue_index in sorted(modifier_residues):
+        start, stop = (
+            int(residue_starts[residue_index]),
+            int(residue_starts[residue_index + 1]),
+        )
+        graph_hash = hash_atom_array(
+            renamed[start:stop],
+            annotations=graph_annotations,
+            bond_order=True,
+            cast_aromatic_bonds_to_same_type=True,
+            use_md5=True,
+        )
+        if graph_hash not in code_by_graph:
+            code = _ATOMIZED_CODE_FORMAT.format(index=next_index)
+            next_index += 1
+            while code in existing_codes:
+                code = _ATOMIZED_CODE_FORMAT.format(index=next_index)
+                next_index += 1
+            code_by_graph[graph_hash] = code
+            existing_codes.add(code)
+        res_names[start:stop] = code_by_graph[graph_hash]
+
+    renamed.set_annotation("res_name", res_names.astype(str))
+    for name in ("is_standard_aa", "is_standard_dna", "is_standard_rna"):
+        if name in renamed.get_annotation_categories():
+            renamed.del_annotation(name)
+    return renamed
+
+
+def _atomize_ligand_bonded_residues(atom_array: AtomArray) -> AtomArray:
+    """Give a custom CCD code to standard residues covalently bonded to a non-polymer.
+
+    OpenFold3 tokenizes those per atom; a custom code is the only lever AF3 exposes.
+    Returns a copy, or the input if there are none.
+    """
+    if atom_array.bonds is None:
+        return atom_array
+    ensure_annotations(atom_array, "is_protein", "is_nucleic_acid")
+    is_polymer = atom_array.is_protein | atom_array.is_nucleic_acid
+
+    targets: set[tuple[str, int]] = set()
+    for i, j, _bond_type in atom_array.bonds.as_array():
+        if is_polymer[i] == is_polymer[j]:
+            continue
+        polymer_idx = i if is_polymer[i] else j
+        # Non-standard residues are already atomized by AF3, so leave their identity alone.
+        if str(atom_array.res_name[polymer_idx]) not in STANDARD_AA:
+            continue
+        targets.add(
+            (str(atom_array.chain_id[polymer_idx]), int(atom_array.res_id[polymer_idx]))
+        )
+
+    if not targets:
+        return atom_array
+    renamed = atom_array.copy()
+    # Skip codes already present, including any minted by _rename_residues_for_af3,
+    # so two structurally different residues never share one custom CCD code.
+    existing_codes = set(np.unique(renamed.res_name).astype(str).tolist())
+    next_index = 1
+    for chain_id, res_id in sorted(targets):
+        code = _ATOMIZED_CODE_FORMAT.format(index=next_index)
+        next_index += 1
+        while code in existing_codes:
+            code = _ATOMIZED_CODE_FORMAT.format(index=next_index)
+            next_index += 1
+        existing_codes.add(code)
+        mask = (renamed.chain_id == chain_id) & (renamed.res_id == res_id)
+        renamed.res_name[mask] = code
+    for name in ("is_standard_aa", "is_standard_dna", "is_standard_rna"):
+        if name in renamed.get_annotation_categories():
+            renamed.del_annotation(name)
+    return renamed
+
+
+def _build_af3_template_dict(
+    atom_array: AtomArray, template_mask: np.ndarray
+) -> dict[str, dict] | None:
+    """Build AF3 templates using the selection resolved before residue and chain renaming.
+
+    Args:
+        atom_array: Prepared structure with finite coordinates.
+        template_mask: Boolean selection aligned to ``atom_array`` after filtering.
+
+    Returns:
+        Dict mapping chain ID → template dict, or ``None`` if the selection contains no atoms.
+    """
+    if not np.any(template_mask):
+        return None
+
+    ensure_annotations(atom_array, "is_protein")
+    non_protein_templated = template_mask & ~atom_array.is_protein
+    if np.any(non_protein_templated):
+        bad_res = np.unique(atom_array.res_name[non_protein_templated])
+        raise ValueError(
+            f"Template query  selects non-protein residues: {bad_res}. "
+            "AF3 structural templating is only supported for protein chains; "
+            "exclude them in the query (e.g. '& ~is_nucleic_acid')."
+        )
+
+    template_dict: dict[str, dict] = {}
+    for chain_id in np.unique(atom_array.chain_id):
+        chain_mask = atom_array.chain_id == chain_id
+        chain_atoms = atom_array[chain_mask]
+        chain_template_mask = template_mask[chain_mask]
+        if not np.any(chain_template_mask):
+            continue
+
+        residue_is_templated_any = apply_residue_wise(
+            chain_atoms, chain_template_mask, np.any
+        )
+
+        query_indices = np.where(residue_is_templated_any)[0].tolist()
+        template_atoms = chain_atoms[chain_template_mask].copy()
+        targets = template_atoms.get_annotation("condition_coordinate_1_atom")
+        conditioned = np.isfinite(targets).all(axis=1)
+        if not np.isfinite(targets[conditioned]).all():
+            raise ValueError("Coordinate template targets must be finite per atom")
+        template_atoms.coord[conditioned] = targets[conditioned]
+        config = CIFWriteConfig(
+            id=f"template_chain_{chain_id}",
+            extra_categories={
+                "pdbx_audit_revision_history": {
+                    "revision_date": date.today().isoformat()
+                }
+            },
+        )
+        template_dict[chain_id] = {
+            "mmcif": to_cif_file(template_atoms, config=config),
+            "query_indices": query_indices,
+            "template_indices": list(range(len(query_indices))),
+        }
+    return template_dict or None
+
+
+def _build_user_ccd_string(atom_array: AtomArray) -> str | None:
+    """Build the user CCD string for AF3 from the input AtomArray.
+
+    Anything that is not a standard polymer residue is added to the user CCD.
+    This ensures that reusing residue names from the CCD is handled correctly.
+
+    NOTE: This will not handle the situation where a given residue name means
+    two different things within the same AtomArray. That should never be done.
+
+    Args:
+        atom_array: Input structure as an AtomArray.
+
+    Returns:
+        Multi-block CIF string for non-standard residues, or ``None``.
+    """
+    ensure_annotations(
+        atom_array, "is_standard_aa", "is_standard_dna", "is_standard_rna"
+    )
+    nonstandard_mask = ~(
+        atom_array.is_standard_aa
+        | atom_array.is_standard_dna
+        | atom_array.is_standard_rna
+    )
+    if not np.any(nonstandard_mask):
+        return None
+
+    user_ccd_arrays: dict[str, AtomArray] = {}
+    for res_array in residue_iter(atom_array[nonstandard_mask]):
+        res_name = res_array.res_name[0]
+        user_ccd_arrays.setdefault(res_name, res_array)
+
+    config = CIFWriteConfig(
+        include_entity_categories=True,
+        id="user_ccd_entry",
+        extra_categories={
+            "pdbx_audit_revision_history": {"revision_date": date.today().isoformat()}
+        },
+    )
+    user_ccd_cif_blocks = {
+        name: _to_cif_or_bcif(arr, config=config)["user_ccd_entry"]
+        for name, arr in user_ccd_arrays.items()
+    }
+
+    buffer = io.StringIO()
+    CIFFile(blocks=user_ccd_cif_blocks).write(buffer)
+    return _inject_empty_chem_comp_bond(buffer.getvalue())
+
+
+def _resolve_path_or_string(value: str) -> str:
+    if "\n" not in value and os.path.exists(value):
+        return Path(value).read_text()
+    return value
+
+
+def build_fold_input_from_cif(
+    *,
+    cif_string: str,
+    cif_name: str,
+    paired_msa: dict[str, str] | None,
+    unpaired_msa: dict[str, str] | None,
+    template: dict[str, Any] | None,
+    user_ccd: str | None,
+    rng_seeds: Sequence[int] | None = None,
+) -> folding_input.Input:
+    """Create an AF3 input from a CIF and optional per-chain overrides.
+
+    ``from_mmcif`` samples a seed at random, so refolds are reproducible only when
+    ``rng_seeds`` is passed.
+    """
+    user_ccd_string = (
+        _resolve_path_or_string(user_ccd) if user_ccd is not None else None
+    )
+    ccd = chemical_components.Ccd(user_ccd=user_ccd_string)
+    fold_input = folding_input.Input.from_mmcif(cif_string, ccd=ccd)
+    replacements: dict[str, Any] = {"name": cif_name, "user_ccd": user_ccd_string}
+    if rng_seeds is not None:
+        replacements["rng_seeds"] = tuple(int(seed) for seed in rng_seeds)
+    fold_input = dataclasses.replace(fold_input, **replacements)
+
+    paired_msa_by_chain = {
+        chain_id: _resolve_path_or_string(value)
+        for chain_id, value in (paired_msa or {}).items()
+    }
+    unpaired_msa_by_chain = {
+        chain_id: _resolve_path_or_string(value)
+        for chain_id, value in (unpaired_msa or {}).items()
+    }
+    template_by_chain: dict[str, dict[str, Any]] = {}
+    for chain_id, value in (template or {}).items():
+        if isinstance(value, str):
+            template_by_chain[chain_id] = {
+                "mmcif": _resolve_path_or_string(value),
+                "query_indices": None,
+                "template_indices": None,
+            }
+        else:
+            template_by_chain[chain_id] = {
+                "mmcif": _resolve_path_or_string(value["mmcif"]),
+                "query_indices": value.get("query_indices"),
+                "template_indices": value.get("template_indices"),
+            }
+
+    updated_chains = []
+    for chain in fold_input.chains:
+        if not isinstance(chain, folding_input.ProteinChain):
+            updated_chains.append(chain)
+            continue
+        templates: Sequence[folding_input.Template] = ()
+        if chain.id in template_by_chain:
+            template_value = template_by_chain[chain.id]
+            query_indices = template_value["query_indices"]
+            template_indices = template_value["template_indices"]
+            if query_indices is None:
+                query_to_template = {
+                    index: index for index in range(len(chain.sequence))
+                }
+            else:
+                if template_indices is None:
+                    raise ValueError(
+                        f"Template for chain {chain.id!r} has query_indices but no template_indices"
+                    )
+                query_to_template = dict(
+                    zip(query_indices, template_indices, strict=True)
+                )
+            templates = (
+                folding_input.Template(
+                    mmcif=template_value["mmcif"],
+                    query_to_template_map=query_to_template,
+                ),
+            )
+        chain._templates = templates
+        chain._paired_msa = paired_msa_by_chain.get(chain.id, "")
+        chain._unpaired_msa = unpaired_msa_by_chain.get(chain.id, "")
+        updated_chains.append(chain)
+    fold_input = dataclasses.replace(fold_input, chains=updated_chains)
+
+    # The loop above fills MSAs in for protein chains only, so an RNA chain would reach
+    # featurisation with unpaired_msa=None, which AF3 rejects; "" is its "custom MSA, no sequences".
+    for chain in fold_input.rna_chains:
+        if chain.unpaired_msa is None:
+            chain._unpaired_msa = unpaired_msa_by_chain.get(chain.id, "")
+    return fold_input
+
+
+def annotated_cif_to_input(
+    path: str | Path,
+    *,
+    name: str | None = None,
+    rng_seeds: Sequence[int] | None = None,
+    openbind0: bool = False,
+    prepared_path: str | Path | None = None,
+) -> folding_input.Input:
+    """Read one materialized assembly and its per-chain MSA paths.
+
+    Coordinate annotations are soft protein templates, not hard constraints.
+    ``prepared_path`` optionally records the model's residue aliases for mapping
+    its predictions back to the original atoms. It does not change coordinates.
+    """
+    path = Path(path)
+    parsed = parse(
+        path,
+        config=ParseConfig.from_preset(
+            "minimal",
+            keep_cif_block=True,
+            return_atom_array_plus=True,
+            cif_ccd_on_mismatch="ignore",
+            add_bond_types_from_struct_conn=("covale", "disulf", "metalc"),
+        ),
+    )
+    atoms = parsed["asym_unit"][0]
+    block = parsed["cif_block"]
+    if "template_hits_by_chain_id" in block:
+        raise ValueError(
+            "AF3/OpenBind does not accept template search hits through this adapter"
+        )
+    groups = block.get("condition_CoordinateGroup_1_atom")
+    if groups is not None and (groups["val"].as_array(int) > 0).any():
+        raise ValueError(
+            "Normalize internal coordinate groups before building templates"
+        )
+    targets = np.full((len(atoms), 3), np.nan)
+    category = block.get("condition_coordinate_1_atom")
+    if category is not None:
+        indices = category["idx0"].as_array(int)
+        values = np.column_stack(
+            [category[f"val{i}"].as_array(float) for i in range(3)]
+        )
+        if (
+            block["atom_site"].row_count != len(atoms)
+            or (indices < 0).any()
+            or (indices >= len(atoms)).any()
+            or len(np.unique(indices)) != len(indices)
+        ):
+            raise ValueError("Ambiguous atom indices in coordinate annotation")
+        if not np.all(np.isfinite(values).all(axis=1) | np.isnan(values).all(axis=1)):
+            raise ValueError("Partially defined coordinate annotation")
+        targets[indices] = values
+    atoms.set_annotation("condition_coordinate_1_atom", targets)
+    msas = {}
+    if "msa_paths_by_chain_id" in block:
+        for chain, column in block["msa_paths_by_chain_id"].items():
+            if chain not in atoms.chain_id:
+                raise ValueError(f"MSA refers to absent chain {chain}")
+            ref = path.parent / column.as_item()
+            with (gzip.open if ref.suffix == ".gz" else open)(ref, "rt") as handle:
+                msas[chain] = handle.read()
+    atoms = _rename_residues_for_af3(atoms)
+    if openbind0:
+        atoms = _atomize_ligand_bonded_residues(atoms)
+    if prepared_path is not None:
+        prepared_path = Path(prepared_path)
+        prepared_path.parent.mkdir(parents=True, exist_ok=True)
+        to_cif_file(
+            atoms,
+            prepared_path,
+            config=CIFWriteConfig(id="prepared_input", include_entity_categories=True),
+        )
+    atoms = atoms[np.isfinite(atoms.coord).all(axis=1)]
+    atoms.set_annotation("occupancy", np.ones(len(atoms)))
+    atoms.set_annotation("b_factor", np.zeros(len(atoms)))
+    if "entity_id" in atoms.get_annotation_categories():
+        atoms.del_annotation("entity_id")
+    selected = np.isfinite(atoms.get_annotation("condition_coordinate_1_atom")).all(
+        axis=1
+    )
+    return build_fold_input_from_cif(
+        cif_string=to_cif_file(
+            atoms.copy(), config=CIFWriteConfig(id=name or path.stem)
+        ),
+        cif_name=name or path.stem,
+        paired_msa=None,
+        unpaired_msa=msas,
+        template=_build_af3_template_dict(atoms, selected),
+        user_ccd=_build_user_ccd_string(atoms),
+        rng_seeds=rng_seeds,
+    )
