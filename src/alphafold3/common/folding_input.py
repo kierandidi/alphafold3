@@ -1032,7 +1032,8 @@ class Input:
       (preserving gaps) instead of renumbering to a contiguous ``1..N``, so the
       featurised ``residue_index`` reflects the input. ``None`` (or a chain
       absent from the mapping) keeps the default contiguous numbering. Populated
-      by :py:meth:`from_mmcif`; unused by the JSON path.
+      by :py:meth:`from_mmcif`. JSON uses contiguous sequence positions;
+      :py:meth:`to_json` translates bond endpoints to those positions.
   """
 
   name: str
@@ -1581,7 +1582,7 @@ class Input:
     )
 
   def to_json(self) -> str:
-    """Converts Input to an AlphaFold JSON."""
+    """Converts Input to AlphaFold JSON with 1-based sequence bond endpoints."""
     # Group only consecutive identical chains to preserve chain order on a JSON
     # round-trip (chain order determines token order and mmCIF ID assignment).
     sequences = []
@@ -1592,6 +1593,19 @@ class Input:
       seq_id = [c.id for c in chains] if len(chains) > 1 else chains[0].id
       sequences.append(chains[0].to_dict(seq_id=seq_id))
 
+    def json_atom(atom: BondAtomId) -> BondAtomId:
+      chain_id, res_id, atom_name = atom
+      numbering = (self.residue_numbering or {}).get(chain_id)
+      if numbering is not None:
+        res_id = numbering.index(res_id) + 1
+      return chain_id, res_id, atom_name
+
+    bonded_atom_pairs = self.bonded_atom_pairs
+    if bonded_atom_pairs is not None:
+      bonded_atom_pairs = tuple(
+          (json_atom(a), json_atom(b)) for a, b in bonded_atom_pairs
+      )
+
     alphafold_json = json.dumps(
         {
             'dialect': JSON_DIALECT,
@@ -1599,7 +1613,7 @@ class Input:
             'name': self.name,
             'sequences': sequences,
             'modelSeeds': self.rng_seeds,
-            'bondedAtomPairs': self.bonded_atom_pairs,
+            'bondedAtomPairs': bonded_atom_pairs,
             'userCCD': self.user_ccd,
         },
         indent=2,
