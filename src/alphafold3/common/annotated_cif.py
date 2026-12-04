@@ -179,7 +179,7 @@ def _build_af3_template_dict(
     """Build AF3 templates using the selection resolved before residue and chain renaming.
 
     Args:
-        atom_array: Original structure with finite coordinates, before model aliases.
+        atom_array: Original structure before model aliases; selected targets must be finite.
         template_mask: Boolean selection aligned to ``atom_array`` after filtering.
 
     Returns:
@@ -456,7 +456,16 @@ def annotated_cif_to_input(
                 msas[chain] = handle.read()
     # Template chemistry belongs to the supplied structure. Model-only aliases
     # (e.g. a glycan-linked ASN) must not turn a standard template residue into UNK.
-    template_atoms = atoms[np.isfinite(atoms.coord).all(axis=1)]
+    resolved = np.isfinite(atoms.coord).all(axis=1)
+    selected = np.isfinite(targets).all(axis=1)
+    bounds = struc.get_residue_starts(atoms, add_exclusive_stop=True)
+    retained = np.repeat(np.logical_or.reduceat(resolved, bounds[:-1]), np.diff(bounds))
+    if np.any(selected & ~retained):
+        raise ValueError(
+            "Coordinate targets refer to fully unresolved residues excluded from model input"
+        )
+    # Saved target coordinates do not require live coordinates for the same atom.
+    template_atoms = atoms[resolved | selected]
     selected = np.isfinite(
         template_atoms.get_annotation("condition_coordinate_1_atom")
     ).all(axis=1)

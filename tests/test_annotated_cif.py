@@ -112,6 +112,57 @@ def test_prepared_snapshot_preserves_unresolved_atoms(annotated_input, tmp_path)
     assert list(result.residue_numbering["A"]) == [3, 9]
 
 
+@pytest.mark.parametrize("openbind0", [False, True])
+def test_saved_targets_survive_unresolved_live_atoms(
+    annotated_input, tmp_path, openbind0
+):
+    path, targets = annotated_input
+    cif = CIFFile.read(path)
+    sites = cif.block["atom_site"]
+    missing = sites["label_atom_id"].as_array(str) == "O"
+    for axis in "xyz":
+        coordinates = sites[f"Cartn_{axis}"].as_array(float)
+        coordinates[missing] = np.nan
+        sites[f"Cartn_{axis}"] = coordinates
+    cif.write(path)
+    prepared = tmp_path / "prepared.cif"
+    result = annotated_cif_to_input(path, openbind0=openbind0, prepared_path=prepared)
+    (chain,) = result.protein_chains
+    assert chain.sequence == "AGA"
+    (template,) = chain.templates
+    template_sites = CIFFile.read(io.StringIO(template.mmcif)).block["atom_site"]
+    observed = np.column_stack(
+        [template_sites[f"Cartn_{axis}"].as_array(float) for axis in "xyz"]
+    )
+    np.testing.assert_allclose(observed, targets, atol=0.001)
+    features = templates.get_polymer_features(
+        chain=structure.from_mmcif(template.mmcif),
+        chain_poly_type=mmcif_names.PROTEIN_CHAIN,
+        query_sequence_length=3,
+        query_to_hit_mapping=template.query_to_template_map,
+    )
+    native_targets = features["template_all_atom_positions"][
+        features["template_all_atom_masks"].astype(bool)
+    ]
+    np.testing.assert_allclose(native_targets, targets, atol=0.001)
+    atoms = parse(prepared, config=ParseConfig.from_preset("minimal"))["asym_unit"][0]
+    assert np.isnan(atoms.coord[missing]).all()
+
+
+def test_target_on_excluded_unresolved_residue_is_rejected(annotated_input):
+    path, _ = annotated_input
+    cif = CIFFile.read(path)
+    sites = cif.block["atom_site"]
+    missing = sites["auth_seq_id"].as_array(int) == 3
+    for axis in "xyz":
+        coordinates = sites[f"Cartn_{axis}"].as_array(float)
+        coordinates[missing] = np.nan
+        sites[f"Cartn_{axis}"] = coordinates
+    cif.write(path)
+    with pytest.raises(ValueError, match="unresolved residues"):
+        annotated_cif_to_input(path)
+
+
 @pytest.mark.parametrize("selected_residues", [(3, 6), (6,), (3, 9)])
 def test_sparse_template_mask_survives_openbind_alignment(tmp_path, selected_residues):
     residues = []
