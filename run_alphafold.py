@@ -38,6 +38,7 @@ import io
 import logging
 import os
 import pathlib
+import tempfile
 
 # Silence tokamax CPU-fallback errors before any other imports fire them.
 # tokamax logs at ERROR when a GPU kernel isn't available, then falls back
@@ -613,9 +614,27 @@ class ModelRunner:
     path = self._autotune_cache_path
     if path and os.path.exists(path):
       print(f'Loading tokamax autotune cache from {path}')
-      with open(path) as f:
-        return tokamax.AutotuningResult.load(f)
+      try:
+        with open(path) as f:
+          return tokamax.AutotuningResult.load(f)
+      except (OSError, ValueError) as error:
+        logging.warning('Ignoring unreadable tokamax cache %s: %s', path, error)
     return None
+
+  def _save_autotune_cache(self):
+    # Serialization can fail when a benchmark contains an exception. Do not
+    # truncate an existing cache, or expose a partial file to another runner.
+    serialized = self._autotune_result.dumps()
+    path = self._autotune_cache_path
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, temporary_path = tempfile.mkstemp(prefix='.tokamax-', dir=directory)
+    try:
+      with os.fdopen(fd, 'w') as f:
+        f.write(serialized)
+      os.replace(temporary_path, path)
+    finally:
+      pathlib.Path(temporary_path).unlink(missing_ok=True)
 
   @functools.cached_property
   def model_params(self) -> hk.Params:
@@ -651,13 +670,11 @@ class ModelRunner:
     if self._autotune_result is None and self._autotune_cache_path:
       try:
         self._autotune_result = tokamax.autotune(self._model, rng_key, featurised_example)
-        os.makedirs(os.path.dirname(os.path.abspath(self._autotune_cache_path)), exist_ok=True)
-        with open(self._autotune_cache_path, 'w') as f:
-          self._autotune_result.dump(f)
+        self._save_autotune_cache()
         print(f'Tokamax autotune cache saved to {self._autotune_cache_path}')
         print('Subsequent runs will load this cache and skip autotuning.')
-      except Exception:
-        pass  # Autotune not supported on this device/jaxlib combo; runs fine without it.
+      except Exception as error:
+        logging.warning('Tokamax autotuning or cache persistence failed: %s', error)
 
     if self._autotune_result is not None:
       with self._autotune_result:
