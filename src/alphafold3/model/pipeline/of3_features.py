@@ -21,7 +21,7 @@ fork never applied them; the OpenBind-0 family does, and they are all gated on
     * the main MSA is each chain's first 16384 rows, deduplicated ignoring
       insertions, before its profile and deletion mean;
   batch side  (`apply`, in this order)
-    * reference conformers centred per `ref_space_uid`;
+    * reference conformers centred and normally translated per `ref_space_uid`;
     * token bonds across two consecutive atomised residues (never to a standard
       neighbour);
     * an atomised polymer token reads restype UNK in `aatype` alone, its MSA query
@@ -37,6 +37,7 @@ fork never applied them; the OpenBind-0 family does, and they are all gated on
 import contextlib
 import dataclasses
 import functools
+import hashlib
 
 from alphafold3.constants import residue_names
 from alphafold3.model.pipeline import of3_templates
@@ -86,6 +87,21 @@ def _centre_conformers(batch):
       axis=-1) / np.maximum(count, 1.0)[:, None]
   flat = (flat - centre[fu]) * w[:, None]
   batch['ref_pos'] = flat.reshape(pos.shape)
+
+
+def _translate_conformers(batch):
+  """Restore OpenFold3's per-conformer N(0, 1) shift after centering."""
+  if 'ref_pos' not in batch:
+    return
+  pos = np.asarray(batch['ref_pos'], dtype=np.float32)
+  uid = np.asarray(batch['ref_space_uid'], dtype=np.int64)
+  if not uid.size:
+    return
+  # Match the reference port: the already-seeded conformers determine the shift.
+  seed = np.frombuffer(hashlib.sha256(pos.tobytes()).digest()[:8], np.uint64)[0]
+  shift = np.random.default_rng(seed).standard_normal((int(uid.max()) + 1, 3)).astype(np.float32)
+  mask = np.asarray(batch['ref_mask']) > 0
+  batch['ref_pos'] = pos + shift[uid] * mask[..., None]
 
 
 def _drop_atoms_by_name(batch, names):
@@ -905,6 +921,7 @@ def prepare_input(fold_input):
 def apply(batch, fold_input):
   """Apply OpenBind-0's conventions to a featurised batch, in place (sokrypton's `apply`, in its order)."""
   _centre_conformers(batch)
+  _translate_conformers(batch)
   _atomized_backbone_bonds(batch, fold_input)
   # restype UNK on an atomised polymer token, in `aatype` alone: the MSA and profile keep the sequence letter
   apply_unknown_restype_on_atomized(batch, nucleic=True, channels=('aatype',))
