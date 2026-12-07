@@ -787,7 +787,7 @@ def test_unaliased_authored_component_keeps_local_stereo(tmp_path, missing_refer
     expected = {str(name): str(tag) for name, tag in zip(template.atom_name, template.stereo, strict=True)
                 if tag in ("R", "S")}
     code = "X_NAG_REF"
-    template.res_name[:] = code
+    template.set_annotation("res_name", np.full(len(template), code))
     atoms = template[template.element != "H"].copy()
     atoms.chain_id[:] = "B"
     atoms.res_id[:] = 1
