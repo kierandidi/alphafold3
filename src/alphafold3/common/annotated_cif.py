@@ -389,8 +389,14 @@ def _alias_reference_ccd(
         caps = ~np.isin(template.atom_name[neighbors], residue.atom_name)
         if np.any(~np.isin(orders[caps], (1, 2, 3))):
             raise ValueError(f"Cannot cap cut aromatic reference bonds at {name}")
+        hydrogens = int(orders[caps].sum())
+        key = (str(residue.chain_id[0]), int(residue.res_id[0]), name)
+        if (atom.GetSymbol() == "N" and atom.GetFormalCharge() == 0 and external_bonds.get(key)
+                and all(bond.GetBondType() == Chem.BondType.SINGLE for bond in atom.GetBonds())):
+            # A reacted neutral amine cannot inherit the protonated parent's valence.
+            hydrogens = min(hydrogens, max(0, 3 - atom.GetDegree()))
         atom.SetNoImplicit(True)
-        atom.SetNumExplicitHs(int(orders[caps].sum()))
+        atom.SetNumExplicitHs(hydrogens)
     Chem.SanitizeMol(mol)
     capped = False
     for atom in mol.GetAtoms():
