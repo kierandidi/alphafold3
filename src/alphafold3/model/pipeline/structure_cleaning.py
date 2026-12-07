@@ -364,6 +364,26 @@ def create_empty_output_struc_and_layout(
       ccd_leaving=ccd_leaving,
   )
 
+  if ccd_leaving is None and polymer_bond_source is not None:
+    pairs = [
+        ((a['chain_id'], int(a['res_id']), a['atom_name']),
+         (b['chain_id'], int(b['res_id']), b['atom_name']))
+        for a, b, _ in polymer_bond_source.iter_bonds()
+    ]
+    names = dict(zip(
+        zip(polymer_bond_source.chain_id, polymer_bond_source.res_id),
+        polymer_bond_source.res_name,
+    ))
+    leaving = declared_bond_leaving_atoms(pairs, names, ccd)
+    keep = np.array([
+        name not in leaving.get((str(chain), int(residue)), ())
+        for chain, residue, name in zip(
+            flat_output_layout.chain_id, flat_output_layout.res_id,
+            flat_output_layout.atom_name, strict=True,
+        )
+    ])
+    flat_output_layout = flat_output_layout[keep]
+
   empty_output_struc = atom_layout.make_structure(
       flat_layout=flat_output_layout,
       atom_coords=np.zeros((flat_output_layout.shape[0], 3)),

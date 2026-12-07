@@ -874,10 +874,11 @@ def make_flat_atom_layout(
         fix_standalone_glycans=fix_standalone_glycans,
     )
 
+    entry = ccd.get(residues.res_name[idx]) or {}
+    flags = dict(zip(entry.get('_chem_comp_atom.atom_id', ()), entry.get('_chem_comp_atom.pdbx_leaving_atom_flag', ())))
+    # Modified peptides can retain their main-chain carboxyl while linking elsewhere.
+    drop_atoms -= {n for n in ('OXT', 'HXT') if flags.get(n, 'Y') != 'Y'}
     if ccd_leaving is not None:
-      entry = ccd.get(residues.res_name[idx]) or {}
-      flags = dict(zip(entry.get('_chem_comp_atom.atom_id', ()), entry.get('_chem_comp_atom.pdbx_leaving_atom_flag', ())))
-      drop_atoms -= {n for n in ('OXT', 'HXT') if flags.get(n, 'Y') != 'Y'}
       if residues.chain_type[idx] in mmcif_names.LIGAND_CHAIN_TYPES:
         # OpenFold3 / protenix keep a glycan's unbonded O1, which AF3 drops (fix_standalone_glycans off)
         drop_atoms = set()
