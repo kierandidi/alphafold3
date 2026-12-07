@@ -1041,6 +1041,41 @@ def test_unresolved_link_uses_native_ligand_residue_numbering(tmp_path, openbind
 
 
 @pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("unresolved", [False, True])
+def test_coordination_keeps_requested_platinum_ligands(tmp_path, openbind0, unresolved):
+    dna = atom_array_from_ccd_code("DG")
+    dna = dna[(dna.element != "H") & (dna.atom_name != "OP3")]
+    dna.chain_id[:] = "A"
+    dna.res_id[:] = 9
+    ligand = atom_array_from_ccd_code("CPT")
+    ligand = ligand[ligand.element != "H"]
+    ligand.chain_id[:] = "Z"
+    ligand.res_id[:] = 49
+    if unresolved:
+        ligand.coord[ligand.atom_name == "CL2"] = np.nan
+    atoms = concatenate([dna, ligand])
+    nitrogen = np.flatnonzero(atoms.atom_name == "N7")[0]
+    platinum = np.flatnonzero(atoms.atom_name == "PT1")[0]
+    atoms.bonds.add_bond(nitrogen, platinum, BondType.COORDINATION)
+    path = tmp_path / "platinum.cif"
+    atom_array_to_file(atoms, path, config=CIFWriteConfig(
+        include_entity_categories=True, extra_categories=explicit_bond_categories(atoms)))
+    result = annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
+    batch = featurise_input(result, chemical_components.Ccd(user_ccd=result.user_ccd), buckets=(64,),
+        ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+        of3_weights=openbind0, openbind0=openbind0)[0]
+    from alphafold3.model import features
+    layout = features._unwrap(batch["token_atoms_layout"])
+    selected = (layout.chain_id == "Z") & batch["pred_dense_atom_mask"]
+    assert set(layout.atom_name[selected]) == {"PT1", "N1", "N2", "CL1", "CL2"}
+    assert result.bonded_atom_types == ("metalc",)
+    assert result.covalent_bond_pairs == ()
+    restored = folding_input.Input.from_json(result.to_json())
+    assert restored.bonded_atom_types == ("metalc",)
+    assert restored.bonded_atom_pairs == ((("A", 1, "N7"), ("Z", 1, "PT1")),)
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
 @pytest.mark.parametrize("codes", [("ALA", "GLY"), ("DA", "DC"), ("C", "G"), ("NAG",), ("NAG", "NAG"), ("MG",)])
 @pytest.mark.parametrize("missing_chain", ["A", "B"])
 def test_unobserved_chain_retains_full_native_features(tmp_path, openbind0, codes, missing_chain):

@@ -20,6 +20,7 @@
 """Prepare PDB structure for training or inference."""
 
 from absl import logging
+from collections.abc import Mapping
 from alphafold3 import structure
 from alphafold3.constants import chemical_component_sets
 from alphafold3.constants import chemical_components
@@ -303,6 +304,7 @@ def create_empty_output_struc_and_layout(
     drop_ligand_leaving_atoms: bool = False,
     fix_standalone_glycans: bool = False,
     ccd_leaving: dict[tuple[str, int], set[str]] | None = None,
+    bond_leaving_atoms: Mapping[tuple[str, int], set[str]] | None = None,
 ) -> tuple[structure.Structure, atom_layout.AtomLayout]:
   """Make zero-coordinate structure from all physical residues.
 
@@ -320,6 +322,7 @@ def create_empty_output_struc_and_layout(
     fix_standalone_glycans: If True, standalone glycans are preserved when
       drop_ligand_leaving_atoms is True.
     ccd_leaving: see atom_layout.make_flat_atom_layout.
+    bond_leaving_atoms: Optional typed-input substitution groups, excluding coordination.
 
   Returns:
     Tuple of structure with all bonds, physical residues and coordinates set to
@@ -374,7 +377,8 @@ def create_empty_output_struc_and_layout(
         zip(polymer_bond_source.chain_id, polymer_bond_source.res_id),
         polymer_bond_source.res_name,
     ))
-    leaving = declared_bond_leaving_atoms(pairs, names, ccd)
+    leaving = (declared_bond_leaving_atoms(pairs, names, ccd)
+               if bond_leaving_atoms is None else bond_leaving_atoms)
     keep = np.array([
         name not in leaving.get((str(chain), int(residue)), ())
         for chain, residue, name in zip(
