@@ -698,8 +698,9 @@ def test_authored_reaction_product_reference_caps_declared_link(tmp_path, openbi
 @pytest.mark.parametrize("openbind0", [False, True])
 @pytest.mark.parametrize("sugar,expected", [("NAG", "R"), ("NDG", "S")])
 @pytest.mark.parametrize("new_conformer", [False, True])
+@pytest.mark.parametrize("missing", [None, "C6", "all"])
 def test_linked_anomer_keeps_reference_stereo_without_predicting_leaving_atoms(
-    tmp_path, openbind0, sugar, expected, new_conformer
+    tmp_path, openbind0, sugar, expected, new_conformer, missing
 ):
     protein = atom_array_from_ccd_code("ASN")
     protein = protein[(protein.element != "H") & (protein.atom_name != "OXT")]
@@ -728,6 +729,8 @@ def test_linked_anomer_keeps_reference_stereo_without_predicting_leaving_atoms(
         ligand.coord = np.array([coordinates[str(name)] for name in ligand.atom_name])
     ligand.chain_id[:] = "B"
     ligand.res_id[:] = 1
+    if missing is not None:
+        ligand.coord[ligand.atom_name == missing if missing != "all" else np.ones(len(ligand), bool)] = np.nan
     atoms = concatenate([protein, ligand])
     left = np.flatnonzero((atoms.chain_id == "A") & (atoms.atom_name == "ND2"))[0]
     right = np.flatnonzero((atoms.chain_id == "B") & (atoms.atom_name == "C1"))[0]
@@ -748,6 +751,68 @@ def test_linked_anomer_keeps_reference_stereo_without_predicting_leaving_atoms(
     observed = {"".join(chr(int(c) + 32) for c in name).strip() for name in batch["ref_atom_name_chars"][mask]}
     assert observed == set(ligand.atom_name)
     assert (("A", 1, "ND2"), ("B", 1, "C1")) in result.bonded_atom_pairs
+
+
+@pytest.mark.parametrize("contradictory", [False, True])
+def test_authored_reference_completion_preserves_observed_stereochemistry(contradictory):
+    template = atom_array_from_ccd_code("NAG")
+    # A supplied mirrored component is meaningful, unlike silently substituting NAG.
+    template.coord[:, 0] *= -1
+    atoms = template[(template.element != "H") & (template.atom_name != "O1")].copy()
+    atoms.chain_id[:] = "B"
+    atoms.res_id[:] = 1
+    atoms.res_name[:] = "L:0"
+    if contradictory:
+        atoms.coord[:, 0] *= -1
+    atoms.coord[atoms.atom_name == "C6"] = np.nan
+    original = atoms.coord.copy()
+    if contradictory:
+        with pytest.raises(ValueError, match="Observed local stereochemistry conflicts"):
+            _alias_reference_ccd(atoms, template, {("B", 1, "C1"): 1}, authored_reference=True)
+    else:
+        reference = _alias_reference_ccd(atoms, template, {("B", 1, "C1"): 1}, authored_reference=True)
+        mol = rdkit_utils.mol_from_ccd_cif({
+            f"_{name}.{key}": column.as_array(str).tolist()
+            for name, category in reference.items() for key, column in category.items()
+        })
+        center = next(atom for atom in mol.GetAtoms() if atom.GetProp("atom_name") == "C5")
+        assert center.GetProp("_CIPCode") == "S"
+    np.testing.assert_array_equal(atoms.coord, original)
+
+
+def test_incomplete_authored_reference_does_not_invent_missing_geometry():
+    template = atom_array_from_ccd_code("NAG")
+    template.coord[template.atom_name == "C6"] = np.nan
+    atoms = template[(template.element != "H") & (template.atom_name != "O1")].copy()
+    atoms.chain_id[:] = "B"
+    atoms.res_id[:] = 1
+    atoms.res_name[:] = "L:0"
+    with pytest.raises(ValueError, match="Unresolved local coordinates.*stereochemistry"):
+        _alias_reference_ccd(atoms, template, {("B", 1, "C1"): 1}, authored_reference=True)
+
+
+@pytest.mark.parametrize("code,missing", [("LYS", "NZ"), ("SER", "OG"), ("THR", "OG1")])
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_partial_standard_reference_keeps_observed_alpha_stereo(code, missing, mirrored):
+    template = atom_array_from_ccd_code(code)
+    atoms = template[template.element != "H"].copy()
+    atoms.res_name[:] = "L:0"
+    if mirrored:
+        atoms.coord[:, 0] *= -1
+    atoms.coord[atoms.atom_name == missing] = np.nan
+    original = atoms.coord.copy()
+    if mirrored:
+        with pytest.raises(ValueError, match="Observed local stereochemistry conflicts"):
+            _alias_reference_ccd(atoms, template, {})
+    else:
+        reference = _alias_reference_ccd(atoms, template, {})
+        mol = rdkit_utils.mol_from_ccd_cif({
+            f"_{name}.{key}": column.as_array(str).tolist()
+            for name, category in reference.items() for key, column in category.items()
+        })
+        center = next(atom for atom in mol.GetAtoms() if atom.GetProp("atom_name") == "CA")
+        assert center.GetProp("_CIPCode") == "S"
+    np.testing.assert_array_equal(atoms.coord, original)
 
 
 @pytest.mark.parametrize(
