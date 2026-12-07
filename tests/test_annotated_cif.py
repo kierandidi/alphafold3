@@ -1089,5 +1089,9 @@ def test_modified_nucleotide_atom_admission(tmp_path, openbind0, code, kind):
         ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
         of3_weights=openbind0, openbind0=openbind0)[0]
     layout = features._unwrap(batch["token_atoms_layout"])
-    assert set(layout.atom_name[batch["pred_dense_atom_mask"]]) == set(atoms.atom_name)
+    expected = set(atoms.atom_name)
+    if not openbind0 or kind == "NON_POLYMER":
+        # These native layouts complete the terminal phosphate from the full CCD.
+        expected.add("OP3")
+    assert set(layout.atom_name[batch["pred_dense_atom_mask"]]) == expected
     assert prepared.exists()
