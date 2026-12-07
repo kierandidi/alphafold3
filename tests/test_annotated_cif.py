@@ -791,6 +791,30 @@ def test_incomplete_authored_reference_does_not_invent_missing_geometry():
         _alias_reference_ccd(atoms, template, {("B", 1, "C1"): 1}, authored_reference=True)
 
 
+@pytest.mark.parametrize("code,missing", [("LYS", "NZ"), ("SER", "OG"), ("THR", "OG1")])
+@pytest.mark.parametrize("mirrored", [False, True])
+def test_partial_standard_reference_keeps_observed_alpha_stereo(code, missing, mirrored):
+    template = atom_array_from_ccd_code(code)
+    atoms = template[template.element != "H"].copy()
+    atoms.res_name[:] = "L:0"
+    if mirrored:
+        atoms.coord[:, 0] *= -1
+    atoms.coord[atoms.atom_name == missing] = np.nan
+    original = atoms.coord.copy()
+    if mirrored:
+        with pytest.raises(ValueError, match="Observed local stereochemistry conflicts"):
+            _alias_reference_ccd(atoms, template, {})
+    else:
+        reference = _alias_reference_ccd(atoms, template, {})
+        mol = rdkit_utils.mol_from_ccd_cif({
+            f"_{name}.{key}": column.as_array(str).tolist()
+            for name, category in reference.items() for key, column in category.items()
+        })
+        center = next(atom for atom in mol.GetAtoms() if atom.GetProp("atom_name") == "CA")
+        assert center.GetProp("_CIPCode") == "S"
+    np.testing.assert_array_equal(atoms.coord, original)
+
+
 @pytest.mark.parametrize(
     "code,missing,rejected",
     [("LYS", "CA", False), ("LYS", "all", False), ("NAG", "C6", True),

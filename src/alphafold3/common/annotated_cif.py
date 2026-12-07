@@ -326,6 +326,27 @@ def _build_af3_template_dict(
     return template_dict or None
 
 
+def _validate_reference_stereochemistry(residue: AtomArray, template: AtomArray) -> None:
+    """Reject a reference that contradicts any fully observed tetrahedral center."""
+    observed = {str(name): i for i, name in enumerate(residue.atom_name)}
+    for center in np.flatnonzero(np.isin(template.stereo, ("R", "S"))):
+        if str(template.atom_name[center]) not in observed:
+            continue
+        neighbors, _ = template.bonds.get_bonds(int(center))
+        retained = [int(i) for i in neighbors if template.element[i] not in ("H", "D")
+                    and str(template.atom_name[i]) in observed]
+        for group in itertools.combinations(retained, 3):
+            indices = [int(center), *group]
+            reference = template.coord[indices]
+            actual = residue.coord[[observed[str(template.atom_name[i])] for i in indices]]
+            if not np.isfinite(actual).all() or not np.isfinite(reference).all():
+                continue
+            expected_volume = float(np.linalg.det(reference[1:] - reference[0]))
+            actual_volume = float(np.linalg.det(actual[1:] - actual[0]))
+            if abs(expected_volume) < .05 or abs(actual_volume) < .05 or expected_volume * actual_volume < 0:
+                raise ValueError("Observed local stereochemistry conflicts with the reference geometry")
+
+
 def _complete_reference_geometry(residue: AtomArray, template: AtomArray) -> AtomArray:
     """Fill missing local tetrahedral geometry from a compatible authored CCD."""
     observed = {str(name): i for i, name in enumerate(residue.atom_name)}
@@ -333,7 +354,6 @@ def _complete_reference_geometry(residue: AtomArray, template: AtomArray) -> Ato
     finite = np.isfinite(residue.coord).all(axis=1)
     if finite.all() or not np.isfinite(template.coord).all():
         return residue
-    neighborhoods = []
     needed = False
     for center in np.flatnonzero(np.isin(template.stereo, ("R", "S"))):
         if str(template.atom_name[center]) not in observed:
@@ -343,7 +363,6 @@ def _complete_reference_geometry(residue: AtomArray, template: AtomArray) -> Ato
                     and str(template.atom_name[i]) in observed]
         local = [int(center), *retained]
         needed |= not finite[[observed[str(template.atom_name[i])] for i in local]].all()
-        neighborhoods.extend([int(center), *group] for group in itertools.combinations(retained, 3))
     if not needed:
         return residue
     # Missing alkene geometry remains unsupported; a tetrahedral fit cannot specify E/Z.
@@ -361,13 +380,7 @@ def _complete_reference_geometry(residue: AtomArray, template: AtomArray) -> Ato
         reference = struc.superimpose(residue.coord[finite], reference[finite]).apply(reference)
     completed = residue.copy()
     completed.coord[~finite] = reference[~finite]
-    for indices in neighborhoods:
-        reference_local = template.coord[indices]
-        local = completed.coord[[observed[str(template.atom_name[i])] for i in indices]]
-        expected = float(np.linalg.det(reference_local[1:] - reference_local[0]))
-        actual = float(np.linalg.det(local[1:] - local[0]))
-        if abs(expected) < .05 or abs(actual) < .05 or expected * actual < 0:
-            raise ValueError("Observed local stereochemistry conflicts with the authored reference geometry")
+    _validate_reference_stereochemistry(completed, template)
     return completed
 
 
@@ -382,6 +395,7 @@ def _alias_reference_ccd(
     names = {str(name): i for i, name in enumerate(template.atom_name)}
     if str(template.res_name[0]) in STANDARD_AA and not np.isfinite(residue.coord).all():
         # Standard amino-acid identity specifies its reference stereochemistry.
+        _validate_reference_stereochemistry(residue, template)
         residue = residue.copy()
         residue.coord = template.coord[[names[str(name)] for name in residue.atom_name]].copy()
     elif authored_reference:
