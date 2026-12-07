@@ -320,7 +320,11 @@ class SingleTemplateEmbedding(hk.Module):
           template_group_indices.astype(jnp.int32),
       )
       points = rigid.translation
-      rigid_vec = rigid[:, None].inverse().apply_to_point(points)  # pyrefly: ignore[bad-index]
+      # Subtract before rotating so fused arithmetic cannot turn a zero
+      # self-displacement into a small residual that normalizes to a unit vector.
+      rigid_vec = rigid.rotation[:, None].apply_inverse_to_point(
+          points - rigid.translation[:, None]
+      )
       unit_vector = rigid_vec.normalized()
       unit_vector = [unit_vector.x, unit_vector.y, unit_vector.z]
 

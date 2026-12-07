@@ -35,6 +35,52 @@ NUM_DENSE = 24
 
 class TemplateModulesTest(absltest.TestCase):
 
+  def test_jit_preserves_template_local_geometry(self):
+    """Compiled template embeddings retain zero self-displacement vectors."""
+    rng = np.random.default_rng(7)
+    positions = rng.normal(size=(NUM_RES, NUM_DENSE, 3)).astype(np.float32)
+    positions += np.array([18.3, -27.1, 42.7], dtype=np.float32)
+    mask = np.zeros((NUM_RES, NUM_DENSE), dtype=np.float32)
+    mask[:, :5] = 1
+    mask[-2:] = 0
+    query = jnp.asarray(
+        rng.normal(size=(NUM_RES, NUM_RES, NUM_PAIR_CHANNEL)), jnp.float32
+    )
+    config = template_modules.TemplateEmbedding.Config(
+        num_channels=8,
+        template_stack=modules.PairFormerIteration.Config(num_layer=0),
+    )
+    global_config = model_config.GlobalConfig(bfloat16='none')
+
+    def forward(positions):
+      templates = features.Templates(
+          aatype=jnp.zeros(NUM_RES, dtype=jnp.int32),
+          atom_positions=positions,
+          atom_mask=jnp.asarray(mask),
+      )
+      pair_mask = jnp.ones((NUM_RES, NUM_RES), dtype=jnp.float32)
+      return template_modules.SingleTemplateEmbedding(config, global_config)(
+          query, templates, pair_mask, pair_mask, jax.random.PRNGKey(1)
+      )
+
+    transformed = hk.transform(forward)
+    params = transformed.init(jax.random.PRNGKey(1), jnp.asarray(positions))
+    expected = transformed.apply(params, None, jnp.asarray(positions))
+    actual = jax.jit(transformed.apply)(params, None, jnp.asarray(positions))
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+    # Integer coordinates retain exact float32 displacements after this large
+    # rigid transform, isolating frame arithmetic from input rounding error.
+    integral = rng.integers(-20, 20, positions.shape).astype(np.float32)
+    rotated = integral[..., [1, 0, 2]] * np.array([-1, 1, 1], np.float32)
+    moved = rotated + np.array([1024, -2048, 4096], np.float32)
+    compiled = jax.jit(transformed.apply)
+    np.testing.assert_allclose(
+        compiled(params, None, jnp.asarray(integral)),
+        compiled(params, None, jnp.asarray(moved)),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
   @hk.testing.transform_and_run
   def test_finite(self):
     config = template_modules.TemplateEmbedding.Config(
