@@ -723,6 +723,9 @@ def annotated_cif_to_input(
         user_ccd=user_ccd,
         rng_seeds=rng_seeds,
     )
+    missing_chains = set(atoms.chain_id) - {chain.id for chain in fold_input.chains}
+    if missing_chains:
+        raise ValueError(f"CIF conversion cannot represent chains with unsupported types: {sorted(map(str, missing_chains))}")
     if requested_bonds is not None:
         # Native ligand residues use 1..N even when source author IDs differ.
         ligand_numbering = {

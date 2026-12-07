@@ -923,3 +923,25 @@ def test_unobserved_chain_retains_full_native_features(tmp_path, openbind0, code
             for key in numeric:
                 np.testing.assert_array_equal(numeric[key], expected[key], err_msg=key)
 
+
+@pytest.mark.parametrize("openbind0", [False, True])
+def test_unrepresentable_chain_rejects_instead_of_returning_partial_input(tmp_path, openbind0):
+    from atomworks.enums import ChainType
+
+    pieces = []
+    for chain, code, position, kind in [
+        ("A", "ALA", 1, ChainType.POLYPEPTIDE_L),
+        ("B", "DA", 1, ChainType.DNA_RNA_HYBRID),
+        ("B", "C", 2, ChainType.DNA_RNA_HYBRID),
+    ]:
+        atoms = atom_array_from_ccd_code(code)
+        atoms = atoms[(atoms.element != "H") & ~np.isin(atoms.atom_name, ["OXT", "OP3", "O3P"])]
+        atoms.chain_id[:] = chain
+        atoms.res_id[:] = position
+        atoms.set_annotation("chain_type", np.full(len(atoms), int(kind)))
+        pieces.append(atoms)
+    path = tmp_path / "unsupported_chain.cif"
+    atom_array_to_file(concatenate(pieces), path, config=CIFWriteConfig(include_entity_categories=True))
+    with pytest.raises(ValueError, match="unsupported types.*B"):
+        annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
+
