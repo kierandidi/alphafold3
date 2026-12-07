@@ -1403,7 +1403,7 @@ class Input:
     chains = []
     residue_numbering: dict[str, Sequence[int]] = {}
     for chain_id, chain_type in zip(
-        struc.group_by_chain.chain_id, struc.group_by_chain.chain_type
+        struc.chains_table.id, struc.chains_table.type
     ):
       sequence = sequences[chain_id]
 

@@ -814,7 +814,7 @@ def test_unresolved_residue_preserves_sequence_msa_and_template_indices(annotate
     assert int(batch["pred_dense_atom_mask"].sum()) == (14 if openbind0 else 15)
 
 
-def test_fully_unresolved_chain_rejects_before_native_conversion(annotated_input):
+def test_fully_unresolved_input_rejects_before_native_conversion(annotated_input):
     path, _ = annotated_input
     cif = CIFFile.read(path)
     for axis in "xyz":
@@ -882,3 +882,41 @@ def test_unresolved_link_uses_native_ligand_residue_numbering(tmp_path, openbind
     native = result.to_structure(chemical_components.Ccd(user_ccd=result.user_ccd))
     left, right = native.bonds.get_atom_indices(native.atom_key)
     assert len(left) == len(right) == 1
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("codes", [("ALA", "GLY"), ("DA", "DC"), ("C", "G"), ("NAG",), ("NAG", "NAG"), ("MG",)])
+@pytest.mark.parametrize("missing_chain", ["A", "B"])
+def test_unobserved_chain_retains_full_native_features(tmp_path, openbind0, codes, missing_chain):
+    pieces = []
+    for chain, sequence in [("A", ("ALA", "GLY")), ("B", codes)]:
+        for index, code in enumerate(sequence):
+            atoms = atom_array_from_ccd_code(code)
+            atoms = atoms[(atoms.element != "H") & ~np.isin(atoms.atom_name, ["OXT", "OP3", "O3P"])]
+            atoms.chain_id[:] = chain
+            atoms.res_id[:] = index * 3 + 7
+            atoms.ins_code[:] = "A" if index == 0 else "B"
+            atoms.coord += [index * 5, 20 if chain == "B" else 0, 0]
+            pieces.append(atoms)
+    atoms = concatenate(pieces)
+    expected = None
+    for missing in (False, True):
+        current = atoms.copy()
+        if missing:
+            current.coord[current.chain_id == missing_chain] = np.nan
+        path = tmp_path / ("missing.cif" if missing else "observed.cif")
+        atom_array_to_file(current, path, config=CIFWriteConfig(include_entity_categories=True))
+        inp = annotated_cif_to_input(path, name="missing_chain", openbind0=openbind0, rng_seeds=(1,))
+        assert {c.id for c in inp.chains} == {"A", "B"}
+        batch = featurise_input(inp, chemical_components.Ccd(user_ccd=inp.user_ccd), buckets=(64,),
+            ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+            of3_weights=openbind0, openbind0=openbind0)[0]
+        numeric = {k: np.asarray(v) for k, v in batch.items()
+                   if hasattr(v, "shape") and np.asarray(v).dtype.kind in "biufc"}
+        if expected is None:
+            expected = numeric
+        else:
+            assert numeric.keys() == expected.keys()
+            for key in numeric:
+                np.testing.assert_array_equal(numeric[key], expected[key], err_msg=key)
+

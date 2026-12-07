@@ -644,9 +644,8 @@ def annotated_cif_to_input(
     # (e.g. a glycan-linked ASN) must not turn a standard template residue into UNK.
     resolved = np.isfinite(atoms.coord).all(axis=1)
     selected = np.isfinite(targets).all(axis=1)
-    for chain in np.unique(atoms.chain_id):
-        if not resolved[atoms.chain_id == chain].any():
-            raise ValueError(f"Chain {chain!r} is fully unresolved; this CIF adapter requires an observed atom per chain")
+    if not resolved.any():
+        raise ValueError("The fully unresolved input has no atom sites for the CIF parser")
     # Query indices include unresolved residues; only selected atoms enter templates.
     templates = _build_af3_template_dict(atoms, selected)
     original_names = atoms.res_name
@@ -684,6 +683,23 @@ def annotated_cif_to_input(
     ))
     # Retain full polymer sequence metadata while omitting unobserved atom sites.
     sites = cif.block["atom_site"]
+    chain_entities = dict(zip(
+        sites["label_asym_id"].as_array(str), sites["label_entity_id"].as_array(str), strict=True,
+    ))
+    cif.block["struct_asym"] = CIFCategory({
+        "id": list(chain_entities), "entity_id": list(chain_entities.values()),
+    })
+    polymer_entities = cif.block["entity_poly"]["entity_id"].as_array(str) if "entity_poly" in cif.block else []
+    nonpoly = ~np.isin(sites["label_entity_id"].as_array(str), polymer_entities)
+    if nonpoly.any():
+        # Match native parsing's temporary scheme for single/multi-residue ligands,
+        # using the full input to retain unobserved residues and author insertions.
+        fields = ("label_asym_id", "label_comp_id", "auth_seq_id", "pdbx_PDB_ins_code", "auth_asym_id")
+        records = list(dict.fromkeys(zip(*(sites[k].as_array(str)[nonpoly] for k in fields), strict=True)))
+        cif.block["pdbx_nonpoly_scheme"] = CIFCategory(dict(zip(
+            ("asym_id", "mon_id", "pdb_seq_num", "pdb_ins_code", "pdb_strand_id"),
+            zip(*records, strict=True), strict=True,
+        )))
     keep = resolved[sites["atom_array_index"].as_array(int)]
     cif.block["atom_site"] = CIFCategory({key: column.as_array()[keep] for key, column in sites.items()})
     requested_bonds = None
