@@ -547,10 +547,11 @@ def _validate_openbind_polymer_atoms(atoms: AtomArray, user_ccd: str | None) -> 
             ) if flag == "Y" and element != "H"} or leaving
         # The output contract already permits the native terminal peptide OXT omission.
         missing = leaving & set(residue.atom_name)
-        terminal = atoms[np.flatnonzero(atoms.chain_id == residue.chain_id[0])[-1]]
-        if (residue.is_protein[0] and residue.res_id[0] == terminal.res_id
-                and residue.ins_code[0] == terminal.ins_code):
-            missing.discard("OXT")
+        if residue.is_protein[0] and "OXT" in missing:
+            terminal = atoms[np.flatnonzero(atoms.chain_id == residue.chain_id[0])[-1]]
+            if (residue.res_id[0] == terminal.res_id
+                    and residue.ins_code[0] == terminal.ins_code):
+                missing.discard("OXT")
         if missing:
             raise ValueError(
                 f"OpenBind cannot retain requested polymer atoms {sorted(missing)} "
