@@ -538,6 +538,35 @@ def _resolve_path_or_string(value: str) -> str:
     return value
 
 
+def _validate_openbind_polymer_atoms(atoms: AtomArray, user_ccd: str | None) -> None:
+    """Reject requested atoms removed by OpenBind's native polymer policy."""
+    ensure_annotations(atoms, "is_protein", "is_nucleic_acid")
+    standard = {*residue_names.PROTEIN_TYPES_WITH_UNKNOWN, *residue_names.NUCLEIC_TYPES_WITH_2_UNKS}
+    ccd = chemical_components.Ccd(user_ccd=user_ccd)
+    for residue in residue_iter(atoms[atoms.is_protein | atoms.is_nucleic_acid]):
+        code = str(residue.res_name[0])
+        leaving = {"OXT"} if residue.is_protein[0] else {"OP3", "O3P"}
+        if code not in standard:
+            entry = ccd.get(code) or {}
+            leaving = {name for name, flag, element in zip(
+                entry.get("_chem_comp_atom.atom_id", ()),
+                entry.get("_chem_comp_atom.pdbx_leaving_atom_flag", ()),
+                entry.get("_chem_comp_atom.type_symbol", ()), strict=True,
+            ) if flag == "Y" and element != "H"} or leaving
+        # The output contract already permits the native terminal peptide OXT omission.
+        missing = leaving & set(residue.atom_name)
+        if residue.is_protein[0] and "OXT" in missing:
+            terminal = atoms[np.flatnonzero(atoms.chain_id == residue.chain_id[0])[-1]]
+            if (residue.res_id[0] == terminal.res_id
+                    and residue.ins_code[0] == terminal.ins_code):
+                missing.discard("OXT")
+        if missing:
+            raise ValueError(
+                f"OpenBind cannot retain requested polymer atoms {sorted(missing)} "
+                f"in {code} at chain {residue.chain_id[0]} residue {residue.res_id[0]}"
+            )
+
+
 def build_fold_input_from_cif(
     *,
     cif_string: str,
@@ -702,6 +731,9 @@ def annotated_cif_to_input(
         for code, original in zip(atoms.res_name, original_names, strict=True)
         if code != original
     }
+    user_ccd = _build_user_ccd_string(atoms, parents)
+    if openbind0:
+        _validate_openbind_polymer_atoms(atoms, user_ccd)
     if prepared_path is not None:
         prepared_path = Path(prepared_path)
         prepared_path.parent.mkdir(parents=True, exist_ok=True)
@@ -714,7 +746,6 @@ def annotated_cif_to_input(
                 extra_categories=explicit_bond_categories(atoms),
             ),
         )
-    user_ccd = _build_user_ccd_string(atoms, parents)
     atoms.set_annotation("occupancy", np.ones(len(atoms)))
     atoms.set_annotation("b_factor", np.zeros(len(atoms)))
     if "entity_id" in atoms.get_annotation_categories():
