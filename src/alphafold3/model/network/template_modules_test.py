@@ -42,6 +42,7 @@ class TemplateModulesTest(absltest.TestCase):
     positions += np.array([18.3, -27.1, 42.7], dtype=np.float32)
     mask = np.zeros((NUM_RES, NUM_DENSE), dtype=np.float32)
     mask[:, :5] = 1
+    mask[-2:] = 0
     query = jnp.asarray(
         rng.normal(size=(NUM_RES, NUM_RES, NUM_PAIR_CHANNEL)), jnp.float32
     )
@@ -67,6 +68,18 @@ class TemplateModulesTest(absltest.TestCase):
     expected = transformed.apply(params, None, jnp.asarray(positions))
     actual = jax.jit(transformed.apply)(params, None, jnp.asarray(positions))
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+    # Integer coordinates retain exact float32 displacements after this large
+    # rigid transform, isolating frame arithmetic from input rounding error.
+    integral = rng.integers(-20, 20, positions.shape).astype(np.float32)
+    rotated = integral[..., [1, 0, 2]] * np.array([-1, 1, 1], np.float32)
+    moved = rotated + np.array([1024, -2048, 4096], np.float32)
+    compiled = jax.jit(transformed.apply)
+    np.testing.assert_allclose(
+        compiled(params, None, jnp.asarray(integral)),
+        compiled(params, None, jnp.asarray(moved)),
+        rtol=1e-5,
+        atol=1e-5,
+    )
 
   @hk.testing.transform_and_run
   def test_finite(self):
