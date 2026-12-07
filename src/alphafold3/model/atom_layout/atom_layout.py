@@ -693,7 +693,8 @@ def get_link_drop_atoms(
         *chemical_component_sets.GLYCAN_LINKING_LIGANDS,
     }:
       if fix_standalone_glycans:
-        if bonded_atoms and 'O1' not in bonded_atoms:
+        # Acceptor links at O4/O6 do not displace the reducing end's O1.
+        if 'C1' in bonded_atoms and 'O1' not in bonded_atoms:
           drop_atoms.update({'O1'})
       else:
         if 'O1' not in bonded_atoms:
