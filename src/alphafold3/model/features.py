@@ -199,6 +199,8 @@ def tokenizer(
     max_atoms_per_token: int,
     flatten_non_standard_residues: bool,
     logging_name: str,
+    *,
+    flatten_mse: bool = False,
 ) -> tuple[atom_layout.AtomLayout, atom_layout.AtomLayout, np.ndarray]:
   """Maps a flat atom layout to tokens for evoformer.
 
@@ -216,6 +218,7 @@ def tokenizer(
     flatten_non_standard_residues: whether to flatten non-standard residues,
       i.e. whether to use one token per atom for non-standard residues.
     logging_name: logging name for debugging (usually the mmcif_id).
+    flatten_mse: Whether preserved MSE uses atom tokens, as in OpenFold3.
 
   Returns:
     A tuple (all_tokens, all_tokens_atoms_layout) with
@@ -261,7 +264,7 @@ def tokenizer(
       if (
           flatten_non_standard_residues
           and res_name not in residue_names.PROTEIN_TYPES_WITH_UNKNOWN
-          and res_name != residue_names.MSE
+          and (res_name != residue_names.MSE or flatten_mse)
       ):
         # For non-standard protein residues take all atoms.
         # NOTE: This may get very large if we include hydrogens.
