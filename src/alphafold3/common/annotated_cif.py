@@ -664,7 +664,8 @@ def annotated_cif_to_input(
         cif_string=atom_array_to_file(
             atoms.copy(),
             config=CIFWriteConfig(
-                id=name or path.stem, extra_categories=explicit_bond_categories(atoms)
+                id=name or path.stem, include_entity_categories=True,
+                extra_categories=explicit_bond_categories(atoms)
             ),
         ),
         cif_name=name or path.stem,
