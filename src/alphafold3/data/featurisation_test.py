@@ -360,8 +360,10 @@ class FeaturisationTest(test_utils.StructureTestCase):
     self.assertNotIn((2, 'O1'), atoms)
     self.assertIn((1, acceptor), atoms)
     bonds = batch['ligand_ligand_bonds'].item()
-    self.assertCountEqual(bonds.atom_name[0], [acceptor, 'C1'])
-    self.assertCountEqual(bonds.res_id[0], [1, 2])
+    self.assertCountEqual(
+        list(zip(bonds.res_id[0], bonds.atom_name[0], strict=True)),
+        [(1, acceptor), (2, 'C1')],
+    )
 
   def test_featurisation_with_fix_standalone_glycans_changed(self):
     fold_input = folding_input.Input(

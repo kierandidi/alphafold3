@@ -174,12 +174,12 @@ def clean_structure(
     polymer_ligand_bonds = inter_chain_bonds.get_polymer_ligand_bonds(
         struc,
         only_glycan_ligands=only_glycan_ligands_for_leaving_atoms,
-        allow_multiple_bonds_per_atom=True,
+        allow_multiple_bonds_per_atom=fix_standalone_glycans,
     )
     ligand_ligand_bonds = inter_chain_bonds.get_ligand_ligand_bonds(
         struc,
         only_glycan_ligands=only_glycan_ligands_for_leaving_atoms,
-        allow_multiple_bonds_per_atom=True,
+        allow_multiple_bonds_per_atom=fix_standalone_glycans,
     )
     all_glycans = {
         *chemical_component_sets.GLYCAN_OTHER_LIGANDS,
