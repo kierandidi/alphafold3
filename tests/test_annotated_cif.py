@@ -3,6 +3,7 @@
 
 import io
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -18,9 +19,9 @@ from biotite.structure.io.pdbx import CIFFile
 from alphafold3.common.annotated_cif import annotated_cif_to_input
 from alphafold3.common import folding_input
 from alphafold3 import structure
-from alphafold3.constants import atom_types, mmcif_names
+from alphafold3.constants import atom_types, mmcif_names, residue_names
 from alphafold3.data import templates
-from alphafold3.model.pipeline import of3_templates
+from alphafold3.model.pipeline import of3_features, of3_templates
 
 
 @pytest.fixture
@@ -253,6 +254,28 @@ def test_glycan_linked_asn_keeps_template_identity_and_selection(tmp_path):
     (chain,) = result.protein_chains
     assert list(result.residue_numbering["A"]) == [135, 143]
     assert chain.ptms[0][0].startswith("L:")  # Model atomization is retained.
+    assert chain.to_dict()["protein"]["sequence"] == "AN"
+    # Gapped residue IDs must address the original query letter in MSA features.
+    batch = {
+        "token_atoms_layout": SimpleNamespace(
+            chain_id=np.array([["A"], ["A"]]),
+            res_id=np.array([[135], [143]]),
+            res_name=np.array([["ALA"], [chain.ptms[0][0]]]),
+        ),
+        "ref_mask": np.ones((2, 1), dtype=bool),
+        "is_protein": np.ones(2, dtype=bool),
+        "asym_id": np.ones(2, dtype=int),
+        "residue_index": np.array([135, 143]),
+        "aatype": np.array([0, 2]),
+        "msa": np.array([[0, 20]]),
+        "profile": np.eye(31)[[0, 20]],
+    }
+    of3_features.apply_query_letter_on_atomized(batch, result)
+    asn = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index("ASN")
+    np.testing.assert_array_equal(batch["msa"], [[0, asn]])
+    np.testing.assert_array_equal(batch["profile"], np.eye(31)[[0, asn]])
+    of3_features._modified_restype_protein_unknown(batch, result)
+    np.testing.assert_array_equal(batch["aatype"], [0, asn])
     assert (("A", 143, "ND2"), ("B", 1, "C1")) in result.bonded_atom_pairs
     (template,) = chain.templates
     sites = CIFFile.read(io.StringIO(template.mmcif)).block["atom_site"]

@@ -516,6 +516,7 @@ def _modified_restype_protein_unknown(batch, fold_input, nucleic_unknown=False):
   asym = np.asarray(batch['asym_id']).reshape(-1)
   resi = np.asarray(batch['residue_index']).reshape(-1)
   aatype = np.array(batch['aatype'])
+  aliases = dict(fold_input.residue_type_aliases)
   for index, chain in enumerate(fold_input.chains):
     mods = (getattr(chain, 'ptms', None)
             or getattr(chain, 'modifications', None) or ())
@@ -523,8 +524,13 @@ def _modified_restype_protein_unknown(batch, fold_input, nucleic_unknown=False):
     # token then carries as HelixFold3's DN (model.hf3_dn_columns)
     from alphafold3.common import folding_input as fi
     nucleic = nucleic_unknown and not isinstance(chain, fi.ProteinChain)
+    numbering = (fold_input.residue_numbering or {}).get(chain.id)
     for _code, residue in mods:
-      aatype[(asym == index + 1) & (resi == int(residue))] = 30 if nucleic else 20   # protein UNK
+      rid = numbering[int(residue) - 1] if numbering is not None else int(residue)
+      restype = 30 if nucleic else 20
+      if _code in aliases:
+        restype = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index(aliases[_code])
+      aatype[(asym == index + 1) & (resi == rid)] = restype
   batch['aatype'] = aatype
   return batch
 
@@ -780,6 +786,8 @@ def apply_query_letter_on_atomized(batch, fold_input):
   layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
   # the sequence as typed: ProteinChain.sequence already swaps a modified position for its CCD parent (X for PXZ)
   seqs = {c.id: getattr(c, '_sequence', c.sequence) for c in fold_input.chains if isinstance(c, folding_input.ProteinChain)}
+  positions = {cid: {rid: i for i, rid in enumerate(ids)}
+               for cid, ids in (fold_input.residue_numbering or {}).items()}
   vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
   standard = _standard_residues()
   mask = np.asarray(batch['ref_mask']).astype(bool)
@@ -790,8 +798,10 @@ def apply_query_letter_on_atomized(batch, fold_input):
     s = np.flatnonzero(mask[t])
     if not s.size or str(layout.res_name[t, s[0]]) in standard:
       continue
-    seq = seqs.get(str(layout.chain_id[t, s[0]]))
-    r = int(layout.res_id[t, s[0]]) - 1
+    cid = str(layout.chain_id[t, s[0]])
+    seq = seqs.get(cid)
+    rid = int(layout.res_id[t, s[0]])
+    r = positions[cid][rid] if cid in positions else rid - 1
     if seq is None or not 0 <= r < len(seq):
       continue
     three = residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(seq[r], residue_names.UNK)

@@ -1045,6 +1045,8 @@ class Input:
   residue_numbering: Mapping[str, Sequence[int]] | None = dataclasses.field(
       default=None, hash=False
   )
+  # Model-only CCD aliases used to atomize otherwise standard amino acids.
+  residue_type_aliases: tuple[tuple[str, str], ...] = ()
 
   def __post_init__(self):
     if not self.rng_seeds:
