@@ -434,8 +434,9 @@ class MSA:
       logging_name: str,
       max_paired_sequence_per_species: int,
       resolve_msa_overlaps: bool = True,
+      query_sequence_by_chain_id: Mapping[str, str] | None = None,
   ) -> Self:
-    """Compute the msa features."""
+    """Compute MSAs, retaining original queries when chemistry uses residue aliases."""
     seen_entities = {}
 
     substruct = atom_layout.make_structure(
@@ -444,7 +445,8 @@ class MSA:
         name=logging_name,
     )
     prot = substruct.filter_to_entity_type(protein=True)
-    num_unique_chains = len(set(prot.chain_single_letter_sequence().values()))
+    query_sequences = substruct.chain_single_letter_sequence() | (query_sequence_by_chain_id or {})
+    num_unique_chains = len({query_sequences[c] for c in prot.chain_single_letter_sequence()})
     need_msa_pairing = num_unique_chains > 1
 
     np_chains_list = []
@@ -459,7 +461,7 @@ class MSA:
       three_letter_sequence = ','.join(chain_tokens.res_name.tolist())
       chain_num_tokens = len(chain_tokens.atom_name)
       if chain_type in mmcif_names.POLYMER_CHAIN_TYPES:
-        sequence = substruct.chain_single_letter_sequence()[b_chain_id]
+        sequence = query_sequences[b_chain_id]
         if chain_type in mmcif_names.NUCLEIC_ACID_CHAIN_TYPES:
           # Only allow nucleic residue types for nucleic chains (can have some
           # protein residues in e.g. tRNA, but that causes MSA search failures).

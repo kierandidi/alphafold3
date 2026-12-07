@@ -1,17 +1,16 @@
 # ruff: noqa: E402 -- skip optional adapter imports when the extra is absent.
 """The CIF adapter runs independently of RFD4 and the inference runner."""
 
+import datetime
 import io
 import sys
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 pytest.importorskip("atomworks")
-from atomworks.io import parse
+from atomworks.io import CIFWriteConfig, atom_array_to_file, parse
 from atomworks.io.config import ParseConfig
-from atomworks.io.utils.io_utils import CIFWriteConfig, to_cif_file
 from biotite.structure import BondType, concatenate
 from biotite.structure.info import residue
 from biotite.structure.io.pdbx import CIFFile
@@ -19,9 +18,15 @@ from biotite.structure.io.pdbx import CIFFile
 from alphafold3.common.annotated_cif import annotated_cif_to_input
 from alphafold3.common import folding_input
 from alphafold3 import structure
-from alphafold3.constants import atom_types, mmcif_names, residue_names
+from alphafold3.constants import (
+    atom_types,
+    chemical_components,
+    mmcif_names,
+    residue_names,
+)
 from alphafold3.data import templates
-from alphafold3.model.pipeline import of3_features, of3_templates
+from alphafold3.data.featurisation import featurise_input
+from alphafold3.model.pipeline import of3_templates
 
 
 @pytest.fixture
@@ -46,7 +51,7 @@ def annotated_input(tmp_path):
             **{f"val{i}": targets[:, i] for i in range(3)},
         },
     }
-    to_cif_file(
+    atom_array_to_file(
         atoms,
         path,
         config=CIFWriteConfig(
@@ -177,7 +182,7 @@ def test_sparse_template_mask_survives_openbind_alignment(tmp_path, selected_res
     atoms = concatenate(residues)
     selected = np.isin(atoms.res_id, selected_residues)
     path = tmp_path / "sparse.cif"
-    to_cif_file(
+    atom_array_to_file(
         atoms,
         path,
         config=CIFWriteConfig(
@@ -216,10 +221,14 @@ def test_sparse_template_mask_survives_openbind_alignment(tmp_path, selected_res
         np.testing.assert_allclose(observed[key], expected[key], atol=0.001)
 
 
-def test_glycan_linked_asn_keeps_template_identity_and_selection(tmp_path):
+@pytest.mark.parametrize("with_msa", [False, True])
+def test_glycan_linked_asn_keeps_template_identity_and_selection(tmp_path, with_msa):
     residues = []
     for code, chain_id, res_id in (
         ("ALA", "A", 135),
+        ("GLY", "A", 136),
+        ("VAL", "A", 137),
+        ("ALA", "A", 138),
         ("ASN", "A", 143),
         ("NAG", "B", 1),
     ):
@@ -236,46 +245,51 @@ def test_glycan_linked_asn_keeps_template_identity_and_selection(tmp_path):
     selected = (atoms.chain_id == "A") & (atoms.atom_name != "O")
     targets = atoms.coord[selected] + [13, -4, 2]
     path, prepared = tmp_path / "glycan.cif", tmp_path / "prepared.cif"
-    to_cif_file(
+    (tmp_path / "chain.a3m").write_text(">query\nAGVAN\n>homolog\nAGVAX\n")
+    atom_array_to_file(
         atoms,
         path,
         config=CIFWriteConfig(
             id="glycan",
             include_entity_categories=True,
             extra_categories={
+                **({"msa_paths_by_chain_id": {"A": "chain.a3m"}} if with_msa else {}),
                 "condition_coordinate_1_atom": {
                     "idx0": np.flatnonzero(selected),
                     **{f"val{i}": targets[:, i] for i in range(3)},
-                }
+                },
             },
         ),
     )
     result = annotated_cif_to_input(path, openbind0=True, prepared_path=prepared)
     (chain,) = result.protein_chains
-    assert list(result.residue_numbering["A"]) == [135, 143]
+    assert list(result.residue_numbering["A"]) == [135, 136, 137, 138, 143]
     assert chain.ptms[0][0].startswith("L:")  # Model atomization is retained.
-    assert chain.to_dict()["protein"]["sequence"] == "AN"
-    # Gapped residue IDs must address the original query letter in MSA features.
-    batch = {
-        "token_atoms_layout": SimpleNamespace(
-            chain_id=np.array([["A"], ["A"]]),
-            res_id=np.array([[135], [143]]),
-            res_name=np.array([["ALA"], [chain.ptms[0][0]]]),
-        ),
-        "ref_mask": np.ones((2, 1), dtype=bool),
-        "is_protein": np.ones(2, dtype=bool),
-        "asym_id": np.ones(2, dtype=int),
-        "residue_index": np.array([135, 143]),
-        "aatype": np.array([0, 2]),
-        "msa": np.array([[0, 20]]),
-        "profile": np.eye(31)[[0, 20]],
-    }
-    of3_features.apply_query_letter_on_atomized(batch, result)
+    assert chain.to_dict()["protein"]["sequence"] == "AGVAN"
+    batch = featurise_input(
+        result,
+        chemical_components.Ccd(user_ccd=result.user_ccd),
+        buckets=(256,),
+        ref_max_modified_date=datetime.date(2021, 9, 30),
+        fix_standalone_glycans=True,
+        of3_weights=True,
+        openbind0=True,
+    )[0]
+    selected_tokens = (batch["asym_id"] == 1) & (batch["residue_index"] == 143)
     asn = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index("ASN")
-    np.testing.assert_array_equal(batch["msa"], [[0, asn]])
-    np.testing.assert_array_equal(batch["profile"], np.eye(31)[[0, asn]])
-    of3_features._modified_restype_protein_unknown(batch, result)
-    np.testing.assert_array_equal(batch["aatype"], [0, asn])
+    assert selected_tokens.sum() == 8
+    np.testing.assert_array_equal(batch["aatype"][selected_tokens], asn)
+    np.testing.assert_array_equal(
+        batch["aatype"][(batch["asym_id"] == 1) & (batch["residue_index"] == 135)], 0
+    )
+    np.testing.assert_array_equal(batch["msa"][0, selected_tokens], asn)
+    np.testing.assert_allclose(
+        batch["profile"][selected_tokens, asn], 0.5 if with_msa else 1
+    )
+    if with_msa:
+        live = batch["msa_mask"][:, selected_tokens].any(axis=1)
+        assert np.any(np.all(batch["msa"][live][:, selected_tokens] == 20, axis=1))
+        np.testing.assert_allclose(batch["profile"][selected_tokens, 20], 0.5)
     assert (("A", 143, "ND2"), ("B", 1, "C1")) in result.bonded_atom_pairs
     (template,) = chain.templates
     sites = CIFFile.read(io.StringIO(template.mmcif)).block["atom_site"]
@@ -312,7 +326,9 @@ def test_modified_template_uses_residue_ids_without_changing_other_masks(
         atoms.set_annotation("b_factor", np.zeros(len(atoms)))
         residues.append(atoms)
     template = folding_input.Template(
-        mmcif=to_cif_file(concatenate(residues), config=CIFWriteConfig(id="modified")),
+        mmcif=atom_array_to_file(
+            concatenate(residues), config=CIFWriteConfig(id="modified")
+        ),
         query_to_template_map={0: 0, 1: 1},
     )
     fold_input = folding_input.Input(
