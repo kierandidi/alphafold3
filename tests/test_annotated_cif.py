@@ -825,31 +825,60 @@ def test_fully_unresolved_chain_rejects_before_native_conversion(annotated_input
 
 
 @pytest.mark.parametrize("openbind0", [False, True])
-@pytest.mark.parametrize("missing", [3, 9])
-def test_unresolved_disulfide_endpoint_keeps_declared_links(tmp_path, openbind0, missing):
+@pytest.mark.parametrize("numbering", [(1, 2), (3, 9)])
+@pytest.mark.parametrize("missing_index", [0, 1])
+def test_unresolved_disulfide_endpoint_keeps_declared_links(tmp_path, openbind0, numbering, missing_index):
     pieces = []
-    for position in [3, 9]:
+    for position in numbering:
         atoms = residue("CYS")
         atoms = atoms[(atoms.element != "H") & (atoms.atom_name != "OXT")]
         atoms.chain_id[:] = "A"
         atoms.res_id[:] = position
-        if position == missing:
+        if position == numbering[missing_index]:
             atoms.coord[:] = np.nan
         pieces.append(atoms)
     atoms = concatenate(pieces)
     sulphurs = np.flatnonzero(atoms.atom_name == "SG")
     atoms.bonds.add_bond(*sulphurs, BondType.SINGLE)
-    carbon = np.flatnonzero((atoms.res_id == 3) & (atoms.atom_name == "C"))[0]
-    nitrogen = np.flatnonzero((atoms.res_id == 9) & (atoms.atom_name == "N"))[0]
+    carbon = np.flatnonzero((atoms.res_id == numbering[0]) & (atoms.atom_name == "C"))[0]
+    nitrogen = np.flatnonzero((atoms.res_id == numbering[1]) & (atoms.atom_name == "N"))[0]
     atoms.bonds.add_bond(carbon, nitrogen, BondType.SINGLE)
     path = tmp_path / "disulfide.cif"
     atom_array_to_file(atoms, path, config=CIFWriteConfig(
         include_entity_categories=True, extra_categories=explicit_bond_categories(atoms)))
     result = annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
     assert result.protein_chains[0].sequence == "CC"
-    assert (("A", 3, "SG"), ("A", 9, "SG")) in result.bonded_atom_pairs
-    assert (("A", 3, "C"), ("A", 9, "N")) in result.bonded_atom_pairs
+    assert (("A", numbering[0], "SG"), ("A", numbering[1], "SG")) in result.bonded_atom_pairs
+    assert (("A", numbering[0], "C"), ("A", numbering[1], "N")) in result.bonded_atom_pairs
+    restored = folding_input.Input.from_json(result.to_json())
+    assert (("A", 1, "SG"), ("A", 2, "SG")) in restored.bonded_atom_pairs
     batch = featurise_input(result, chemical_components.Ccd(user_ccd=result.user_ccd), buckets=(32,),
         ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
         of3_weights=openbind0, openbind0=openbind0)[0]
     assert int(batch["pred_dense_atom_mask"].sum()) == (12 if openbind0 else 13)
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+def test_unresolved_link_uses_native_ligand_residue_numbering(tmp_path, openbind0):
+    protein = atom_array_from_ccd_code("HIS")
+    protein = protein[(protein.element != "H") & (protein.atom_name != "OXT")]
+    protein.chain_id[:] = "A"
+    protein.res_id[:] = 9
+    protein.coord[protein.atom_name == "NE2"] = np.nan
+    metal = atom_array_from_ccd_code("ZN")
+    metal.chain_id[:] = "Z"
+    metal.res_id[:] = 45
+    atoms = concatenate([protein, metal])
+    nitrogen = np.flatnonzero(atoms.atom_name == "NE2")[0]
+    zinc = np.flatnonzero(atoms.element == "ZN")[0]
+    atoms.bonds.add_bond(nitrogen, zinc, BondType.COORDINATION)
+    path = tmp_path / "coordination.cif"
+    atom_array_to_file(atoms, path, config=CIFWriteConfig(
+        include_entity_categories=True, extra_categories=explicit_bond_categories(atoms)))
+    result = annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
+    assert (("A", 9, "NE2"), ("Z", 1, "ZN")) in result.bonded_atom_pairs
+    restored = folding_input.Input.from_json(result.to_json())
+    assert (("A", 1, "NE2"), ("Z", 1, "ZN")) in restored.bonded_atom_pairs
+    native = result.to_structure(chemical_components.Ccd(user_ccd=result.user_ccd))
+    left, right = native.bonds.get_atom_indices(native.atom_key)
+    assert len(left) == len(right) == 1

@@ -692,9 +692,9 @@ def annotated_cif_to_input(
         # can instead refer to any atom in the complete sequence's CCD layout.
         links = cif.block["struct_conn"]
         endpoints = [list(zip(
-            links[f"ptnr{i}_label_asym_id"].as_array(str),
-            links[f"ptnr{i}_label_seq_id"].as_array(int),
-            links[f"ptnr{i}_label_atom_id"].as_array(str), strict=True,
+            map(str, links[f"ptnr{i}_label_asym_id"].as_array(str)),
+            map(int, links[f"ptnr{i}_label_seq_id"].as_array(int)),
+            map(str, links[f"ptnr{i}_label_atom_id"].as_array(str)), strict=True,
         )) for i in (1, 2)]
         requested_bonds = tuple(zip(*endpoints, strict=True))
         del cif.block["struct_conn"]
@@ -708,6 +708,16 @@ def annotated_cif_to_input(
         rng_seeds=rng_seeds,
     )
     if requested_bonds is not None:
+        # Native ligand residues use 1..N even when source author IDs differ.
+        ligand_numbering = {
+            chain.id: {int(res_id): i + 1 for i, res_id in enumerate(dict.fromkeys(
+                atoms.res_id[atoms.chain_id == chain.id]
+            ))} for chain in fold_input.ligands
+        }
+        requested_bonds = tuple(tuple(
+            (chain, ligand_numbering.get(chain, {}).get(res_id, res_id), atom)
+            for chain, res_id, atom in pair
+        ) for pair in requested_bonds)
         fold_input = dataclasses.replace(fold_input, bonded_atom_pairs=requested_bonds)
     # Atomization changes token chemistry, not the query's amino-acid sequence.
     for chain in fold_input.protein_chains:
