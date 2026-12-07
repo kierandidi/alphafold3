@@ -152,12 +152,14 @@ def _compute_asym_entity_and_sym_id(
 
   Args:
     all_tokens: atom layout containing a representative atom for each token.
+    entity_aliases: Equivalent residue names used only for entity comparison.
 
   Returns:
     A Chains object
   """
 
   # Find identical sequences and assign entity_id and sym_id to every chain.
+  entity_aliases = entity_aliases or {}
   seq_to_entity_id_sym_id = {}
   seen_chain_ids = set()
   chain_ids = []
@@ -168,7 +170,7 @@ def _compute_asym_entity_and_sym_id(
     if chain_id not in seen_chain_ids:
       asym_id = len(seen_chain_ids) + 1
       seen_chain_ids.add(chain_id)
-      seq = tuple((entity_aliases or {}).get(name, name)
+      seq = tuple(entity_aliases.get(name, name)
                   for name in all_tokens.res_name[all_tokens.chain_id == chain_id])
       if seq not in seq_to_entity_id_sym_id:
         entity_id = len(seq_to_entity_id_sym_id) + 1
