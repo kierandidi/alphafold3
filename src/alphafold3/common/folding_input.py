@@ -1020,6 +1020,9 @@ class Input:
       IDs must be set if there are any bonded atoms. Residue IDs are 1-indexed.
       Atoms in ligands defined by SMILES can't be bonded since SMILES doesn't
       define unique atom names.
+    bonded_atom_types: Optional covale/metalc types aligned with the bonds.
+      Coordination retains model bond features but cannot remove leaving groups.
+      The optional JSON extension is bondedAtomTypes; absent types are covalent.
     user_ccd: Optional user-defined chemical component dictionary in the CIF
       format. This can be used to provide additional CCD entries that are not
       present in the default CCD and thus define arbitrary new ligands. This is
@@ -1040,6 +1043,8 @@ class Input:
   chains: Sequence[ProteinChain | RnaChain | DnaChain | Ligand]
   rng_seeds: Sequence[int]
   bonded_atom_pairs: Sequence[tuple[BondAtomId, BondAtomId]] | None = None
+  # Chemical types affect substitution chemistry; model bond features encode presence.
+  bonded_atom_types: tuple[str, ...] | None = None
   user_ccd: str | None = None
   # Excluded from __hash__ (a Mapping is unhashable) but kept in __eq__.
   residue_numbering: Mapping[str, Sequence[int]] | None = dataclasses.field(
@@ -1076,6 +1081,12 @@ class Input:
       object.__setattr__(
           self, 'bonded_atom_pairs', tuple(self.bonded_atom_pairs)
       )
+    if self.bonded_atom_types is not None:
+      if len(self.bonded_atom_types) != len(self.bonded_atom_pairs or ()):
+        raise ValueError('bondedAtomTypes must align with bondedAtomPairs.')
+      if set(self.bonded_atom_types) - {'covale', 'metalc'}:
+        raise ValueError('bondedAtomTypes supports only covale and metalc.')
+      object.__setattr__(self, 'bonded_atom_types', tuple(self.bonded_atom_types))
 
     if self.residue_numbering is not None:
       object.__setattr__(
@@ -1220,6 +1231,7 @@ class Input:
             'modelSeeds',
             'sequences',
             'bondedAtomPairs',
+            'bondedAtomTypes',
             'userCCD',
             'userCCDPath',
         },
@@ -1352,6 +1364,7 @@ class Input:
         chains=chains,
         rng_seeds=[int(seed) for seed in raw_json['modelSeeds']],
         bonded_atom_pairs=bonded_atom_pairs,
+        bonded_atom_types=raw_json.get('bondedAtomTypes'),
         user_ccd=user_ccd,
     )
 
@@ -1499,6 +1512,15 @@ class Input:
         residue_numbering=residue_numbering or None,
     )
 
+  @property
+  def covalent_bond_pairs(self) -> tuple[tuple[BondAtomId, BondAtomId], ...]:
+    """Declared bonds that can remove covalent leaving groups."""
+    pairs = tuple(self.bonded_atom_pairs or ())
+    if self.bonded_atom_types is None:
+      return pairs
+    return tuple(pair for pair, kind in zip(pairs, self.bonded_atom_types, strict=True)
+                 if kind != mmcif_names.METAL_COORDINATION)
+
   def to_structure(self, ccd: chemical_components.Ccd) -> structure.Structure:
     """Converts Input to a Structure.
 
@@ -1626,6 +1648,8 @@ class Input:
             'sequences': sequences,
             'modelSeeds': self.rng_seeds,
             'bondedAtomPairs': bonded_atom_pairs,
+            **({'bondedAtomTypes': self.bonded_atom_types}
+               if self.bonded_atom_types is not None else {}),
             'userCCD': self.user_ccd,
         },
         indent=2,

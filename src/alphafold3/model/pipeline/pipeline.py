@@ -271,6 +271,7 @@ class WholePdbPipeline:
       templates_by_chain_id: Mapping[str, Sequence[folding_input.Template]],
       random_seed: int | None = None,
       ccd_leaving: Mapping[tuple[str, int], set[str]] | None = None,
+      bond_leaving_atoms: Mapping[tuple[str, int], set[str]] | None = None,
       query_sequence_by_chain_id: Mapping[str, str] | None = None,
       entity_aliases: Mapping[str, str] | None = None,
   ) -> feat_batch.Batch:
@@ -355,6 +356,7 @@ class WholePdbPipeline:
             drop_ligand_leaving_atoms=self._config.drop_ligand_leaving_atoms,
             fix_standalone_glycans=self._config.fix_standalone_glycans,
             ccd_leaving=ccd_leaving,
+            bond_leaving_atoms=bond_leaving_atoms,
         )
     )
 
@@ -580,6 +582,12 @@ class WholePdbPipeline:
     ccd_leaving = None
     if self._config.openbind0:
       ccd_leaving = of3_features.leaving_atoms(struct, fold_input, ccd)
+    bond_leaving_atoms = None
+    if fold_input.bonded_atom_types is not None and not self._config.openbind0:
+      res_names = dict(zip(zip(struct.chain_id, struct.res_id), struct.res_name))
+      bond_leaving_atoms = structure_cleaning.declared_bond_leaving_atoms(
+          fold_input.covalent_bond_pairs, res_names, ccd
+      )
     unpaired_msa_by_chain_id = {}
     paired_msa_by_chain_id = {}
     templates_by_chain_id = {}
@@ -601,6 +609,7 @@ class WholePdbPipeline:
         templates_by_chain_id=templates_by_chain_id,
         random_seed=random_seed,
         ccd_leaving=ccd_leaving,
+        bond_leaving_atoms=bond_leaving_atoms,
         # Model-only CCD aliases must not change the MSA query or its profile.
         query_sequence_by_chain_id=(
             {chain.id: chain._sequence for chain in fold_input.protein_chains}

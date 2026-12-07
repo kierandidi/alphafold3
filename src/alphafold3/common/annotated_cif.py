@@ -40,7 +40,7 @@ from rdkit import Chem
 
 from alphafold3.common import folding_input
 from alphafold3.data.tools import rdkit_utils
-from alphafold3.constants import chemical_components, residue_names
+from alphafold3.constants import chemical_components, mmcif_names, residue_names
 
 _ATOMIZED_CODE_FORMAT = "L:{index}"
 _CHEM_COMP_BOND_EMPTY_LOOP = (
@@ -779,17 +779,23 @@ def annotated_cif_to_input(
     keep = resolved[sites["atom_array_index"].as_array(int)]
     cif.block["atom_site"] = CIFCategory({key: column.as_array()[keep] for key, column in sites.items()})
     requested_bonds = None
-    if not resolved.all() and "struct_conn" in cif.block:
-        # The structure parser requires observed endpoints. Native Input bonds
-        # can instead refer to any atom in the complete sequence's CCD layout.
+    coordination_bonds = ()
+    if "struct_conn" in cif.block:
+        # Retain chemical connection types and unresolved endpoints separately
+        # from the native structure parser's observed-only bond representation.
         links = cif.block["struct_conn"]
         endpoints = [list(zip(
             map(str, links[f"ptnr{i}_label_asym_id"].as_array(str)),
             map(int, links[f"ptnr{i}_label_seq_id"].as_array(int)),
             map(str, links[f"ptnr{i}_label_atom_id"].as_array(str)), strict=True,
         )) for i in (1, 2)]
-        requested_bonds = tuple(zip(*endpoints, strict=True))
-        del cif.block["struct_conn"]
+        declared_bonds = tuple(zip(*endpoints, strict=True))
+        coordination_bonds = tuple(pair for pair, kind in zip(
+            declared_bonds, links["conn_type_id"].as_array(str), strict=True,
+        ) if kind == mmcif_names.METAL_COORDINATION)
+        if not resolved.all():
+            requested_bonds = declared_bonds
+            del cif.block["struct_conn"]
     fold_input = build_fold_input_from_cif(
         cif_string=cif.serialize(),
         cif_name=name or path.stem,
@@ -802,18 +808,27 @@ def annotated_cif_to_input(
     missing_chains = set(atoms.chain_id) - {chain.id for chain in fold_input.chains}
     if missing_chains:
         raise ValueError(f"CIF conversion cannot represent chains with unsupported types: {sorted(map(str, missing_chains))}")
-    if requested_bonds is not None:
+    if requested_bonds is not None or coordination_bonds:
         # Native ligand residues use 1..N even when source author IDs differ.
         ligand_numbering = {
             chain.id: {int(res_id): i + 1 for i, res_id in enumerate(dict.fromkeys(
                 atoms.res_id[atoms.chain_id == chain.id]
             ))} for chain in fold_input.ligands
         }
-        requested_bonds = tuple(tuple(
-            (chain, ligand_numbering.get(chain, {}).get(res_id, res_id), atom)
-            for chain, res_id, atom in pair
-        ) for pair in requested_bonds)
-        fold_input = dataclasses.replace(fold_input, bonded_atom_pairs=requested_bonds)
+        def native_pair(pair: tuple[folding_input.BondAtomId, folding_input.BondAtomId]) -> tuple[folding_input.BondAtomId, ...]:
+            """Translate source ligand numbering into native sequence positions."""
+            return tuple((chain, ligand_numbering.get(chain, {}).get(res_id, res_id), atom)
+                         for chain, res_id, atom in pair)
+
+        if requested_bonds is not None:
+            fold_input = dataclasses.replace(fold_input, bonded_atom_pairs=tuple(map(native_pair, requested_bonds)))
+        if coordination_bonds:
+            coordination = {tuple(sorted(native_pair(pair))) for pair in coordination_bonds}
+            types = tuple("metalc" if tuple(sorted(pair)) in coordination else "covale"
+                          for pair in fold_input.bonded_atom_pairs)
+            if types.count("metalc") != len(coordination):
+                raise ValueError("Native input cannot retain every declared coordination bond")
+            fold_input = dataclasses.replace(fold_input, bonded_atom_types=types)
     # Atomization changes token chemistry, not the query's amino-acid sequence.
     for chain in fold_input.protein_chains:
         sequence = list(chain._sequence)

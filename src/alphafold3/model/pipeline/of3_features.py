@@ -648,7 +648,7 @@ def leaving_atoms(struct, fold_input, ccd):
   res_name_of = dict(
       zip(zip(struct.chain_id.tolist(), struct.res_id.tolist()), struct.res_name.tolist()))
   leaving = dict(structure_cleaning.declared_bond_leaving_atoms(
-      fold_input.bonded_atom_pairs, res_name_of, ccd))
+      fold_input.covalent_bond_pairs, res_name_of, ccd))
   polymer = ~np.isin(struct.chain_type, list(mmcif_names.NON_POLYMER_CHAIN_TYPES))
   chains, res_ids, res_names = struct.chain_id[polymer], struct.res_id[polymer], struct.res_name[polymer]
   protein = struct.chain_type[polymer] == mmcif_names.PROTEIN_CHAIN
