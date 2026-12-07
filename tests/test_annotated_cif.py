@@ -780,6 +780,42 @@ def test_authored_reference_completion_preserves_observed_stereochemistry(contra
     np.testing.assert_array_equal(atoms.coord, original)
 
 
+@pytest.mark.parametrize("missing_reference", [False, True])
+@pytest.mark.parametrize("missing_observed", [False, True])
+def test_unaliased_authored_component_keeps_local_stereo(tmp_path, missing_reference, missing_observed):
+    template = atom_array_from_ccd_code("NAG")
+    expected = {str(name): str(tag) for name, tag in zip(template.atom_name, template.stereo, strict=True)
+                if tag in ("R", "S")}
+    code = "X_NAG_REF"
+    template.set_annotation("res_name", np.full(len(template), code))
+    atoms = template[template.element != "H"].copy()
+    atoms.chain_id[:] = "B"
+    atoms.res_id[:] = 1
+    if missing_reference:
+        template.coord[:] = np.nan
+    if missing_observed:
+        atoms.coord[atoms.atom_name == "C6"] = np.nan
+    path = tmp_path / "unaliased.cif"
+    atom_array_to_file(atoms, path, config=CIFWriteConfig(
+        include_entity_categories=True, ccd_entries={code: template},
+    ))
+    parsed = parse(path, config=ParseConfig.from_preset(
+        "minimal", return_atom_array_plus=True, cif_ccd_on_mismatch="ignore",
+    ))["asym_unit"][0]
+    assert code in parsed._custom_ccd_registry
+    original = parsed.coord.copy()
+    if missing_reference and missing_observed:
+        with pytest.raises(ValueError, match="Unresolved local coordinates.*stereochemistry"):
+            _build_user_ccd_string(parsed)
+    else:
+        ccd = chemical_components.Ccd(user_ccd=_build_user_ccd_string(parsed))
+        mol = rdkit_utils.mol_from_ccd_cif(ccd[code])
+        observed = {atom.GetProp("atom_name"): atom.GetProp("_CIPCode") for atom in mol.GetAtoms()
+                    if atom.HasProp("_CIPCode")}
+        assert observed == expected
+    np.testing.assert_array_equal(parsed.coord, original)
+
+
 def test_incomplete_authored_reference_does_not_invent_missing_geometry():
     template = atom_array_from_ccd_code("NAG")
     template.coord[template.atom_name == "C6"] = np.nan

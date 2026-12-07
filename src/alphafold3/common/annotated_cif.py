@@ -549,8 +549,15 @@ def _build_user_ccd_string(
         res_name = res_array.res_name[0]
         user_ccd_arrays.setdefault(res_name, res_array)
 
+    registry = getattr(atom_array, "_custom_ccd_registry", {})
+    references = dict(alias_parents or {})
+    for name in user_ccd_arrays.keys() & registry.keys():
+        if not np.isfinite(registry[name].coord).all():
+            # Unaliased reaction products also need local stereo when their
+            # supplied CCD has no usable reference geometry.
+            references.setdefault(name, name)
     external_bonds: dict[tuple[str, int, str], int] = {}
-    if alias_parents and atom_array.bonds is not None:
+    if references and atom_array.bonds is not None:
         positions = get_all_residue_positions(atom_array)
         for left, right, order in atom_array.bonds.as_array():
             if positions[left] == positions[right] or order not in (1, 2, 3):
@@ -570,10 +577,9 @@ def _build_user_ccd_string(
         name: CIFFile.deserialize(atom_array_to_file(arr, config=config)).block
         for name, arr in user_ccd_arrays.items()
     }
-    registry = getattr(atom_array, "_custom_ccd_registry", {})
     with custom_ccd_residues(registry):
         available = get_available_ccd_codes()
-        for alias, parent in (alias_parents or {}).items():
+        for alias, parent in references.items():
             if alias not in user_ccd_arrays or parent not in available:
                 continue
             template = atom_array_from_ccd_code(parent)
