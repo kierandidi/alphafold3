@@ -945,3 +945,33 @@ def test_unrepresentable_chain_rejects_instead_of_returning_partial_input(tmp_pa
     with pytest.raises(ValueError, match="unsupported types.*B"):
         annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
 
+
+@pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("row_seed", [0, 1])
+def test_reference_features_ignore_chemical_bond_row_order(tmp_path, openbind0, row_seed):
+    atoms = atom_array_from_ccd_code("HEM")
+    atoms = atoms[atoms.element != "H"]
+    atoms.chain_id[:] = "A"
+    path = tmp_path / "heme.cif"
+    atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True))
+    expected = None
+    for permuted in (False, True):
+        if permuted:
+            cif = CIFFile.read(path)
+            bonds = cif.block["chem_comp_bond"]
+            order = np.random.default_rng(row_seed).permutation(bonds.row_count)
+            cif.block["chem_comp_bond"] = CIFCategory({key: column.as_array()[order] for key, column in bonds.items()})
+            cif.write(path)
+        inp = annotated_cif_to_input(path, name="heme_bond_order", openbind0=openbind0, rng_seeds=(1,))
+        batch = featurise_input(inp, chemical_components.Ccd(user_ccd=inp.user_ccd), buckets=(64,),
+            ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+            of3_weights=openbind0, openbind0=openbind0)[0]
+        numeric = {key: np.asarray(value) for key, value in batch.items()
+                   if hasattr(value, "shape") and np.asarray(value).dtype.kind in "biufc"}
+        if expected is None:
+            expected = numeric
+        else:
+            assert numeric.keys() == expected.keys()
+            for key in numeric:
+                np.testing.assert_array_equal(numeric[key], expected[key], err_msg=key)
+
