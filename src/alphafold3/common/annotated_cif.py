@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import gzip
+import itertools
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -325,13 +326,62 @@ def _build_af3_template_dict(
     return template_dict or None
 
 
+def _complete_reference_geometry(residue: AtomArray, template: AtomArray) -> AtomArray:
+    """Fill missing local tetrahedral geometry from a compatible authored CCD."""
+    observed = {str(name): i for i, name in enumerate(residue.atom_name)}
+    names = {str(name): i for i, name in enumerate(template.atom_name)}
+    finite = np.isfinite(residue.coord).all(axis=1)
+    if finite.all() or not np.isfinite(template.coord).all():
+        return residue
+    neighborhoods = []
+    needed = False
+    for center in np.flatnonzero(np.isin(template.stereo, ("R", "S"))):
+        if str(template.atom_name[center]) not in observed:
+            continue
+        neighbors, _ = template.bonds.get_bonds(int(center))
+        retained = [int(i) for i in neighbors if template.element[i] not in ("H", "D")
+                    and str(template.atom_name[i]) in observed]
+        local = [int(center), *retained]
+        needed |= not finite[[observed[str(template.atom_name[i])] for i in local]].all()
+        neighborhoods.extend([int(center), *group] for group in itertools.combinations(retained, 3))
+    if not needed:
+        return residue
+    # Missing alkene geometry remains unsupported; a tetrahedral fit cannot specify E/Z.
+    for left, right, order in template.bonds.as_array():
+        if order != 2:
+            continue
+        if all(any(i != other and template.element[i] not in ("H", "D")
+                   for i in template.bonds.get_bonds(int(center))[0])
+               for center, other in ((left, right), (right, left))):
+            return residue
+    reference = template.coord[[names[str(name)] for name in residue.atom_name]]
+    if finite.any():
+        if finite.sum() < 3 or np.linalg.matrix_rank(residue.coord[finite] - residue.coord[finite].mean(0)) < 2:
+            return residue
+        reference = struc.superimpose(residue.coord[finite], reference[finite]).apply(reference)
+    completed = residue.copy()
+    completed.coord[~finite] = reference[~finite]
+    for indices in neighborhoods:
+        reference_local = template.coord[indices]
+        local = completed.coord[[observed[str(template.atom_name[i])] for i in indices]]
+        expected = float(np.linalg.det(reference_local[1:] - reference_local[0]))
+        actual = float(np.linalg.det(local[1:] - local[0]))
+        if abs(expected) < .05 or abs(actual) < .05 or expected * actual < 0:
+            raise ValueError("Observed local stereochemistry conflicts with the authored reference geometry")
+    return completed
+
+
 def _alias_reference_ccd(
     residue: AtomArray,
     template: AtomArray,
     external_bonds: Mapping[tuple[str, int, str], int],
+    *,
+    authored_reference: bool = False,
 ) -> CIFBlock:
     """Retain CCD stereochemical context and cap cut reference-fragment bonds."""
     names = {str(name): i for i, name in enumerate(template.atom_name)}
+    if authored_reference:
+        residue = _complete_reference_geometry(residue, template)
     if str(template.res_name[0]) in STANDARD_AA and not np.isfinite(residue.coord).all():
         # Standard amino-acid identity specifies its reference stereochemistry.
         residue = residue.copy()
@@ -497,7 +547,8 @@ def _build_user_ccd_string(
         name: CIFFile.deserialize(atom_array_to_file(arr, config=config)).block
         for name, arr in user_ccd_arrays.items()
     }
-    with custom_ccd_residues(getattr(atom_array, "_custom_ccd_registry", {})):
+    registry = getattr(atom_array, "_custom_ccd_registry", {})
+    with custom_ccd_residues(registry):
         available = get_available_ccd_codes()
         for alias, parent in (alias_parents or {}).items():
             if alias not in user_ccd_arrays or parent not in available:
@@ -506,7 +557,9 @@ def _build_user_ccd_string(
             # A heavy-only authored component does not authorize inferred Hs.
             if not np.isin(template.element, ("H", "D")).any():
                 continue
-            reference = _alias_reference_ccd(user_ccd_arrays[alias], template, external_bonds)
+            reference = _alias_reference_ccd(
+                user_ccd_arrays[alias], template, external_bonds, authored_reference=parent in registry,
+            )
             original_atoms = user_ccd_cif_blocks[alias]["chem_comp_atom"]
             reference_atoms = reference["chem_comp_atom"]
             names = reference_atoms["atom_id"].as_array(str)
