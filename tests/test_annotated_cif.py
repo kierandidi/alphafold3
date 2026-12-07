@@ -13,7 +13,7 @@ from atomworks.io import CIFWriteConfig, atom_array_to_file, parse
 from atomworks.io.config import ParseConfig
 from biotite.structure import BondType, concatenate
 from biotite.structure.info import residue
-from biotite.structure.io.pdbx import CIFFile
+from biotite.structure.io.pdbx import CIFCategory, CIFFile
 
 from alphafold3.common.annotated_cif import annotated_cif_to_input
 from alphafold3.common import folding_input
@@ -374,3 +374,41 @@ def test_modified_template_uses_residue_ids_without_changing_other_masks(
             batch["template_atom_mask"][0, token], expected_mask
         )
         assert not batch["template_atom_positions"][0, token, ~expected_mask].any()
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+def test_declared_backbone_bond_survives_numbering_gaps(
+    annotated_input, tmp_path, openbind0
+):
+    path, _ = annotated_input
+    cif = CIFFile.read(path)
+    cif.block["struct_conn"] = CIFCategory(
+        {
+            "id": ["bonded_gap"],
+            "conn_type_id": ["covale"],
+            "pdbx_value_order": ["sing"],
+            "ptnr1_label_asym_id": ["A"],
+            "ptnr1_label_seq_id": [3],
+            "ptnr1_label_comp_id": ["ALA"],
+            "ptnr1_label_atom_id": ["C"],
+            "ptnr2_label_asym_id": ["A"],
+            "ptnr2_label_seq_id": [6],
+            "ptnr2_label_comp_id": ["GLY"],
+            "ptnr2_label_atom_id": ["N"],
+        }
+    )
+    cif.write(path)
+    prepared = tmp_path / "prepared.cif"
+    result = annotated_cif_to_input(
+        path, rng_seeds=(1,), openbind0=openbind0, prepared_path=prepared
+    )
+    expected = (("A", 3, "C"), ("A", 6, "N"))
+    assert result.bonded_atom_pairs == (expected,)
+    assert result.residue_numbering == {"A": (3, 6, 9)}
+    # The second numbering gap is genuinely unlinked; do not synthesize its bond.
+    config = ParseConfig.from_preset(
+        "minimal", add_bond_types_from_struct_conn=("covale", "disulf", "metalc")
+    )
+    original = parse(path, config=config)["asym_unit"][0]
+    loaded = parse(prepared, config=config)["asym_unit"][0]
+    assert loaded.bonds.as_set() == original.bonds.as_set()

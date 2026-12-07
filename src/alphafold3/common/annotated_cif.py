@@ -17,14 +17,19 @@ from typing import Any
 
 import biotite.structure as struc
 import numpy as np
-from atomworks.constants import STANDARD_AA
+from atomworks.constants import STANDARD_AA, STANDARD_DNA, STANDARD_RNA
 from atomworks.enums import ChainType
 from atomworks.io import CIFWriteConfig, atom_array_to_file, parse
 from atomworks.io.config import ParseConfig
 from atomworks.io.utils.annotator import ensure_annotations
+from atomworks.io.utils.atom_array import chain_identifier
 from atomworks.io.utils.bonds import hash_atom_array
-from biotite.structure import AtomArray
+from biotite.structure import AtomArray, BondType, get_all_residue_positions
 from biotite.structure.io.pdbx import CIFCategory, CIFFile
+from biotite.structure.io.pdbx.convert import (
+    PDBX_BOND_TYPE_TO_ORDER,
+    PDBX_BOND_TYPE_TO_TYPE_ID,
+)
 from biotite.structure.residues import apply_residue_wise, residue_iter
 
 from alphafold3.common import folding_input
@@ -38,6 +43,60 @@ _CHEM_COMP_BOND_EMPTY_LOOP = (
     "_chem_comp_bond.value_order\n"
     "_chem_comp_bond.pdbx_aromatic_flag\n"
 )
+
+
+def explicit_bond_categories(array: AtomArray) -> dict[str, dict[str, np.ndarray]]:
+    """Retain declared canonical backbone bonds when numbering gaps prevent inference."""
+    if array.bonds is None:
+        return {}
+    left, right, order = array.bonds.as_array().T
+    positions = get_all_residue_positions(array)
+    swap = positions[left] > positions[right]
+    left, right = np.where(swap, right, left), np.where(swap, left, right)
+    canonical = np.isin(array.res_name, STANDARD_AA + STANDARD_DNA + STANDARD_RNA)
+    instances = chain_identifier(array)
+    backbone = ((array.atom_name[left] == "C") & (array.atom_name[right] == "N")) | (
+        (array.atom_name[left] == "O3'") & (array.atom_name[right] == "P")
+    )
+    gaps = (
+        canonical[left]
+        & canonical[right]
+        & backbone
+        & (instances[left] == instances[right])
+        & (positions[right] == positions[left] + 1)
+        & (array.res_id[right] != array.res_id[left] + 1)
+        & np.isin(order, [BondType.ANY, BondType.SINGLE])
+    )
+    if not gaps.any():
+        return {}
+    # Extra categories replace generated categories, so retain every other link too.
+    inter = positions[left] != positions[right]
+    left, right, order = left[inter], right[inter], order[inter]
+    columns = {
+        "id": np.arange(1, len(left) + 1),
+        "conn_type_id": np.array([PDBX_BOND_TYPE_TO_TYPE_ID[o] for o in order]),
+        "pdbx_value_order": np.array(
+            [PDBX_BOND_TYPE_TO_ORDER[o] or "?" for o in order]
+        ),
+    }
+    for partner, indices in enumerate((left, right), 1):
+        for field, annotation in (
+            ("label_asym_id", "chain_id"),
+            ("label_comp_id", "res_name"),
+            ("label_seq_id", "res_id"),
+            ("label_atom_id", "atom_name"),
+        ):
+            columns[f"ptnr{partner}_{field}"] = array.get_annotation(annotation)[
+                indices
+            ]
+        columns[f"pdbx_ptnr{partner}_PDB_ins_code"] = np.where(
+            array.ins_code[indices] == "", ".", array.ins_code[indices]
+        )
+        if "transformation_id" in array.get_annotation_categories():
+            columns[f"ptnr{partner}_transformation_id"] = array.transformation_id[
+                indices
+            ].astype(str)
+    return {"struct_conn": columns}
 
 
 def _inject_empty_chem_comp_bond(cif_str: str) -> str:
@@ -477,7 +536,11 @@ def annotated_cif_to_input(
         atom_array_to_file(
             atoms,
             prepared_path,
-            config=CIFWriteConfig(id="prepared_input", include_entity_categories=True),
+            config=CIFWriteConfig(
+                id="prepared_input",
+                include_entity_categories=True,
+                extra_categories=explicit_bond_categories(atoms),
+            ),
         )
     atoms = atoms[np.isfinite(atoms.coord).all(axis=1)]
     atoms.set_annotation("occupancy", np.ones(len(atoms)))
@@ -486,7 +549,10 @@ def annotated_cif_to_input(
         atoms.del_annotation("entity_id")
     fold_input = build_fold_input_from_cif(
         cif_string=atom_array_to_file(
-            atoms.copy(), config=CIFWriteConfig(id=name or path.stem)
+            atoms.copy(),
+            config=CIFWriteConfig(
+                id=name or path.stem, extra_categories=explicit_bond_categories(atoms)
+            ),
         ),
         cif_name=name or path.stem,
         paired_msa=None,
