@@ -16,7 +16,9 @@ from biotite.structure import BondType, concatenate
 from biotite.structure.info import residue
 from biotite.structure.io.pdbx import CIFCategory, CIFFile
 
-from alphafold3.common.annotated_cif import annotated_cif_to_input, _build_user_ccd_string
+from alphafold3.common.annotated_cif import (
+    annotated_cif_to_input, _build_user_ccd_string, _alias_reference_ccd,
+)
 from alphafold3.common import folding_input
 from alphafold3 import structure
 from alphafold3.constants import (
@@ -646,3 +648,30 @@ def test_linked_anomer_keeps_reference_stereo_without_predicting_leaving_atoms(
     observed = {"".join(chr(int(c) + 32) for c in name).strip() for name in batch["ref_atom_name_chars"][mask]}
     assert observed == set(ligand.atom_name)
     assert (("A", 1, "ND2"), ("B", 1, "C1")) in result.bonded_atom_pairs
+
+
+@pytest.mark.parametrize(
+    "code,missing,rejected",
+    [("LYS", "CA", True), ("LYS", "all", True), ("NAG", "C6", True),
+     ("LYS", "NZ", False), ("NAG", "C8", False)],
+)
+def test_alias_reference_rejects_unresolved_stereocenters(code, missing, rejected):
+    template = atom_array_from_ccd_code(code)
+    atoms = template[(template.element != "H") & (template.atom_name != "O1")].copy()
+    atoms.chain_id[:] = "A"
+    atoms.res_id[:] = 1
+    atoms.res_name[:] = "L:1"
+    atoms.coord[:] = np.nan if missing == "all" else atoms.coord
+    atoms.coord[atoms.atom_name == missing] = np.nan
+    bonds = {("A", 1, "C1" if code == "NAG" else "NZ"): 1}
+    if rejected:
+        with pytest.raises(ValueError, match="Unresolved local coordinates.*stereochemistry"):
+            _alias_reference_ccd(atoms, template, bonds)
+    else:
+        reference = _alias_reference_ccd(atoms, template, bonds)
+        mol = rdkit_utils.mol_from_ccd_cif({
+            f"_{name}.{key}": column.as_array(str).tolist()
+            for name, category in reference.items() for key, column in category.items()
+        })
+        center = next(a for a in mol.GetAtoms() if a.GetProp("atom_name") == ("CA" if code == "LYS" else "C5"))
+        assert center.GetProp("_CIPCode") == ("S" if code == "LYS" else "R")

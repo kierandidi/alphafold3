@@ -300,6 +300,18 @@ def _alias_reference_ccd(
 ) -> CIFBlock:
     """Retain CCD stereochemical context and cap cut reference-fragment bonds."""
     names = {str(name): i for i, name in enumerate(template.atom_name)}
+    observed = {str(name): i for i, name in enumerate(residue.atom_name)}
+    for center in np.flatnonzero(np.isin(template.stereo, ("R", "S"))):
+        if str(template.atom_name[center]) not in observed:
+            continue
+        neighbors, _ = template.bonds.get_bonds(int(center))
+        local = [observed[str(template.atom_name[i])] for i in (center, *neighbors)
+                 if str(template.atom_name[i]) in observed and template.element[i] not in ("H", "D")]
+        if not np.isfinite(residue.coord[local]).all():
+            raise ValueError(
+                "Unresolved local coordinates cannot specify reference stereochemistry "
+                f"for {template.res_name[center]}:{template.atom_name[center]}"
+            )
     context: dict[int, int] = {}
     for name in residue.atom_name:
         index = names[str(name)]
