@@ -538,6 +538,54 @@ def test_modified_peptide_uses_link_anchor_leaving_atoms(openbind0):
     assert set(layout.atom_name[selected]) == {'N', 'CA', 'C', 'O', 'OXT', 'CB', 'CG', 'OD1'}
 
 
+@pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("reaction", ["unlinked", "linked", "neutral_linked"])
+@pytest.mark.parametrize("code,carbon,leaving,letter", [("ASN", "CG", "ND2", "N"), ("GLN", "CD", "NE2", "Q")])
+def test_reacted_amide_keeps_product_atoms_and_explicit_anchor(tmp_path, openbind0, reaction, code, carbon, leaving, letter):
+    from alphafold3.model import features
+
+    lysine = atom_array_from_ccd_code("LYS")
+    lysine = lysine[lysine.element != "H"]
+    lysine.chain_id[:] = "A"
+    lysine.res_id[:] = 1
+    amide = atom_array_from_ccd_code(code)
+    amide = amide[(amide.element != "H") & (amide.atom_name != leaving)]
+    amide.chain_id[:] = "B"
+    amide.res_id[:] = 1
+    lysine.coord += amide.coord[amide.atom_name == carbon][0] + [1.35, 0, 0] - lysine.coord[lysine.atom_name == "NZ"][0]
+    atoms = concatenate([lysine, amide])
+    left = np.flatnonzero((atoms.chain_id == "A") & (atoms.atom_name == "NZ")).item()
+    right = np.flatnonzero((atoms.chain_id == "B") & (atoms.atom_name == carbon)).item()
+    linked = reaction != "unlinked"
+    if reaction == "neutral_linked":
+        atoms.charge[left] = 0
+    if linked:
+        atoms.bonds.add_bond(left, right, BondType.SINGLE)
+    source = tmp_path / "amide.cif"
+    atom_array_to_file(atoms, source, config=CIFWriteConfig(
+        include_entity_categories=True, extra_categories=explicit_bond_categories(atoms),
+    ))
+    inp = annotated_cif_to_input(source, rng_seeds=(1,), openbind0=openbind0)
+    assert {c.id: c._sequence for c in inp.protein_chains} == {"A": "K", "B": letter}
+    batch = featurise_input(
+        inp, chemical_components.Ccd(user_ccd=inp.user_ccd), buckets=(64,),
+        ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+        of3_weights=openbind0, openbind0=openbind0,
+    )[0]
+    layout = features._unwrap(batch["token_atoms_layout"])
+    mask = batch["pred_dense_atom_mask"]
+    assert (leaving in set(layout.atom_name[(layout.chain_id == "B") & mask])) == (not linked)
+    if reaction == "neutral_linked":
+        nitrogen = (layout.chain_id == "A") & (layout.atom_name == "NZ") & mask
+        assert batch["ref_charge"][nitrogen].tolist() == [0]
+    if linked:
+        tokens = [np.flatnonzero(np.any((layout.chain_id == c) & (layout.atom_name == name) & mask, axis=1)).item()
+                  for c, name in [("A", "NZ"), ("B", carbon)]]
+        pairs = batch["tokens_to_ligand_ligand_bonds:gather_idxs"]
+        valid = batch["tokens_to_ligand_ligand_bonds:gather_mask"].all(axis=1)
+        assert frozenset(tokens) in {frozenset(pair) for pair in pairs[valid]}
+
+
 @pytest.mark.parametrize("code,anchor", [("HIS", "NE2"), ("LYS", "NZ")])
 def test_linked_residue_reference_retains_hydrogens_and_charge(tmp_path, code, anchor):
     protein = atom_array_from_ccd_code(code)
