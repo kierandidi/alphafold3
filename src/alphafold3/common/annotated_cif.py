@@ -521,6 +521,14 @@ def _build_user_ccd_string(
                 if category in reference:
                     user_ccd_cif_blocks[alias][category] = reference[category]
 
+    for block in user_ccd_cif_blocks.values():
+        if "chem_comp_bond" not in block:
+            continue
+        bonds = block["chem_comp_bond"]
+        names = np.sort(np.column_stack([bonds[f"atom_id_{i}"].as_array(str) for i in (1, 2)]), axis=1)
+        order = np.lexsort((names[:, 1], names[:, 0]))
+        block["chem_comp_bond"] = CIFCategory({key: column.as_array()[order] for key, column in bonds.items()})
+
     return _inject_empty_chem_comp_bond(CIFFile(user_ccd_cif_blocks).serialize())
 
 
