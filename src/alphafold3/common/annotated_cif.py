@@ -18,7 +18,7 @@ from typing import Any
 
 import biotite.structure as struc
 import numpy as np
-from atomworks.constants import STANDARD_AA
+from atomworks.constants import METAL_ELEMENTS, STANDARD_AA
 from atomworks.enums import ChainType
 from atomworks.io import CIFWriteConfig, atom_array_to_file, parse
 from atomworks.io.config import ParseConfig
@@ -440,10 +440,19 @@ def _alias_reference_ccd(
             if ((int(left) in context or int(right) in context)
                     and left_name in indices and right_name in indices):
                 residue.bonds.add_bond(indices[left_name], indices[right_name], int(order))
-    mol = atom_array_to_rdkit(
+    mol = Chem.RWMol(atom_array_to_rdkit(
         residue, hydrogen_policy="keep", sanitize=False,
         attempt_fixing_corrupted_molecules=False, set_coord=True,
-    )
+    ))
+    # AtomWorks coordination edges are undirected; RDKit counts donor -> metal.
+    for left, right, order in residue.bonds.as_array():
+        if (
+            order == struc.BondType.COORDINATION
+            and residue.element[left].upper() in METAL_ELEMENTS
+            and residue.element[right].upper() not in METAL_ELEMENTS
+        ):
+            mol.RemoveBond(int(left), int(right))
+            mol.AddBond(int(right), int(left), Chem.BondType.DATIVE)
     for atom in mol.GetAtoms():
         name = atom.GetProp("atom_name")
         matches = np.flatnonzero(template.atom_name == name)

@@ -1075,6 +1075,33 @@ def test_coordination_keeps_requested_platinum_ligands(tmp_path, openbind0, unre
     assert restored.bonded_atom_pairs == ((("A", 1, "N7"), ("Z", 1, "PT1")),)
 
 
+@pytest.mark.parametrize("metal_position", [0, 2, 4])
+def test_reference_coordination_preserves_amine_valence_for_any_atom_order(metal_position):
+    template = atom_array_from_ccd_code("CPT")
+    atoms = template[template.element != "H"]
+    metal = int(np.flatnonzero(atoms.atom_name == "PT1")[0])
+    for left, right, _ in atoms.bonds.as_array().copy():
+        atoms.bonds.add_bond(int(left), int(right), BondType.COORDINATION)
+    order = np.insert(np.flatnonzero(atoms.atom_name != "PT1"), metal_position, metal)
+    atoms = atoms[order]
+    reference = _alias_reference_ccd(atoms, template, {})
+    names = reference["chem_comp_atom"]["atom_id"].as_array(str)
+    elements = reference["chem_comp_atom"]["type_symbol"].as_array(str)
+    np.testing.assert_array_equal(names[elements != "H"], atoms.atom_name)
+    charges = reference["chem_comp_atom"]["charge"].as_array(int)
+    np.testing.assert_array_equal(charges[elements != "H"], atoms.charge)
+    np.testing.assert_array_equal(charges[elements == "H"], 0)
+    assert np.count_nonzero(elements == "H") == 6
+    bonds = reference["chem_comp_bond"]
+    edges = list(zip(bonds["atom_id_1"].as_array(str), bonds["atom_id_2"].as_array(str), strict=True))
+    hydrogens = set(names[elements == "H"])
+    for nitrogen in ("N1", "N2"):
+        assert sum(nitrogen in edge and bool(set(edge) & hydrogens) for edge in edges) == 3
+    assert {frozenset(edge) for edge in edges if not set(edge) & hydrogens} == {
+        frozenset(("PT1", donor)) for donor in ("N1", "N2", "CL1", "CL2")
+    }
+
+
 @pytest.mark.parametrize("openbind0", [False, True])
 @pytest.mark.parametrize("codes", [("ALA", "GLY"), ("DA", "DC"), ("C", "G"), ("NAG",), ("NAG", "NAG"), ("MG",)])
 @pytest.mark.parametrize("missing_chain", ["A", "B"])
