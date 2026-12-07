@@ -11,11 +11,12 @@ import pytest
 pytest.importorskip("atomworks")
 from atomworks.io import CIFWriteConfig, atom_array_to_file, parse
 from atomworks.io.config import ParseConfig
+from atomworks.io.utils.ccd import atom_array_from_ccd_code, custom_ccd_residues
 from biotite.structure import BondType, concatenate
 from biotite.structure.info import residue
 from biotite.structure.io.pdbx import CIFCategory, CIFFile
 
-from alphafold3.common.annotated_cif import annotated_cif_to_input
+from alphafold3.common.annotated_cif import annotated_cif_to_input, _build_user_ccd_string
 from alphafold3.common import folding_input
 from alphafold3 import structure
 from alphafold3.constants import (
@@ -25,6 +26,7 @@ from alphafold3.constants import (
     residue_names,
 )
 from alphafold3.data import templates
+from alphafold3.data.tools import rdkit_utils
 from alphafold3.data.featurisation import featurise_input
 from alphafold3.model.pipeline import of3_templates
 
@@ -486,3 +488,161 @@ def test_modified_peptide_uses_link_anchor_leaving_atoms(openbind0):
     layout = features._unwrap(batch['token_atoms_layout'])
     selected = (layout.res_id == 2) & batch['pred_dense_atom_mask']
     assert set(layout.atom_name[selected]) == {'N', 'CA', 'C', 'O', 'OXT', 'CB', 'CG', 'OD1'}
+
+
+@pytest.mark.parametrize("code,anchor", [("HIS", "NE2"), ("LYS", "NZ")])
+def test_linked_residue_reference_retains_hydrogens_and_charge(tmp_path, code, anchor):
+    protein = atom_array_from_ccd_code(code)
+    protein = protein[(protein.element != "H") & (protein.atom_name != "OXT")]
+    protein.chain_id[:] = "A"
+    protein.res_id[:] = 1
+    sugar = atom_array_from_ccd_code("NAG")
+    sugar = sugar[(sugar.element != "H") & (sugar.atom_name != "O1")]
+    sugar.chain_id[:] = "B"
+    sugar.res_id[:] = 1
+    atoms = concatenate([protein, sugar])
+    left = np.flatnonzero((atoms.chain_id == "A") & (atoms.atom_name == anchor))[0]
+    right = np.flatnonzero((atoms.chain_id == "B") & (atoms.atom_name == "C1"))[0]
+    atoms.bonds.add_bond(left, right, BondType.SINGLE)
+    path = tmp_path / "linked.cif"
+    atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True))
+    result = annotated_cif_to_input(path, openbind0=True, rng_seeds=(1,))
+    (chain,) = result.protein_chains
+    alias = chain.ptms[0][0]
+    ccd = chemical_components.Ccd(user_ccd=result.user_ccd)
+    reference = rdkit_utils.mol_from_ccd_cif(ccd[alias])
+    observed = {atom.GetProp("atom_name"): atom for atom in reference.GetAtoms()}
+    assert observed.keys() == set(protein.atom_name)
+    for name, charge in zip(protein.atom_name, protein.charge, strict=True):
+        assert observed[name].GetFormalCharge() == charge
+        assert observed[name].GetNumRadicalElectrons() == 0
+    assert observed["CA"].HasProp("_CIPCode")
+    assert observed["CA"].GetProp("_CIPCode") == "S"
+    assert (("A", 1, anchor), ("B", 1, "C1")) in result.bonded_atom_pairs
+
+
+def test_alias_reference_preserves_authored_heavy_only_ccd():
+    template = atom_array_from_ccd_code("ALA")
+    template = template[template.element != "H"]
+    template.res_name[:] = "ZZZ"
+    atoms = template.copy()
+    atoms.res_name[:] = "L:0"
+    with custom_ccd_residues({"ZZZ": template}):
+        original = _build_user_ccd_string(atoms)
+        result = _build_user_ccd_string(atoms, {"L:0": "ZZZ"})
+    assert result == original
+    ccd = chemical_components.Ccd(user_ccd=result)
+    assert "H" not in ccd["L:0"]["_chem_comp_atom.type_symbol"]
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("second_sugar", ["NAG", "NGA"])
+def test_linked_sugar_epimers_keep_distinct_reference_components(tmp_path, openbind0, second_sugar):
+    pieces = []
+    for code, chain, position in [("ASN", "A", 1), ("ASN", "A", 2), ("NAG", "B", 1), (second_sugar, "C", 1)]:
+        atoms = atom_array_from_ccd_code(code)
+        atoms = atoms[(atoms.element != "H") & ~np.isin(atoms.atom_name, ["OXT"] if code == "ASN" else ["O1"])]
+        atoms.chain_id[:] = chain
+        atoms.res_id[:] = position
+        pieces.append(atoms)
+    atoms = concatenate(pieces)
+    for position, chain in [(1, "B"), (2, "C")]:
+        left = np.flatnonzero((atoms.chain_id == "A") & (atoms.res_id == position) & (atoms.atom_name == "ND2"))[0]
+        right = np.flatnonzero((atoms.chain_id == chain) & (atoms.atom_name == "C1"))[0]
+        atoms.bonds.add_bond(left, right, BondType.SINGLE)
+    source = tmp_path / "epimers.cif"
+    atom_array_to_file(atoms, source, config=CIFWriteConfig(include_entity_categories=True))
+    result = annotated_cif_to_input(source, openbind0=openbind0, rng_seeds=(1,))
+    codes = {chain.id: chain.ccd_ids[0] for chain in result.ligands}
+    assert (codes["B"] == codes["C"]) == (second_sugar == "NAG")
+    ccd = chemical_components.Ccd(user_ccd=result.user_ccd)
+    for chain, expected in [("B", "S"), ("C", "S" if second_sugar == "NAG" else "R")]:
+        mol = rdkit_utils.mol_from_ccd_cif(ccd[codes[chain]])
+        center = next(atom for atom in mol.GetAtoms() if atom.GetProp("atom_name") == "C4")
+        assert center.GetProp("_CIPCode") == expected
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+def test_authored_reaction_product_reference_caps_declared_link(tmp_path, openbind0):
+    product = atom_array_from_ccd_code("4PA")
+    carbon = np.flatnonzero(product.atom_name == "CAI")[0]
+    oxygen = np.flatnonzero(product.atom_name == "OAD")[0]
+    product.bonds.add_bond(carbon, oxygen, BondType.SINGLE)
+    product.charge[oxygen] = -1
+    protein = atom_array_from_ccd_code("SER")
+    protein = protein[(protein.element != "H") & (protein.atom_name != "OXT")]
+    protein.chain_id[:] = "A"
+    protein.res_id[:] = 1
+    ligand = product[product.element != "H"]
+    ligand.chain_id[:] = "B"
+    ligand.res_id[:] = 1
+    atoms = concatenate([protein, ligand])
+    left = np.flatnonzero((atoms.chain_id == "A") & (atoms.atom_name == "OG"))[0]
+    right = np.flatnonzero((atoms.chain_id == "B") & (atoms.atom_name == "CAI"))[0]
+    atoms.bonds.add_bond(left, right, BondType.SINGLE)
+    source = tmp_path / "reaction.cif"
+    atom_array_to_file(atoms, source, config=CIFWriteConfig(include_entity_categories=True, ccd_entries={"4PA": product}))
+    result = annotated_cif_to_input(source, openbind0=openbind0, rng_seeds=(1,))
+    code = result.ligands[0].ccd_ids[0]
+    reference = rdkit_utils.mol_from_ccd_cif(chemical_components.Ccd(user_ccd=result.user_ccd)[code])
+    observed = {atom.GetProp("atom_name"): atom for atom in reference.GetAtoms()}
+    assert observed["CAI"].GetNumRadicalElectrons() == 0
+    assert observed["CAI"].GetTotalNumHs() == 1
+    assert observed["OAD"].GetFormalCharge() == -1
+    assert observed.keys() == set(ligand.atom_name)
+    assert (("A", 1, "OG"), ("B", 1, "CAI")) in result.bonded_atom_pairs
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("sugar,expected", [("NAG", "R"), ("NDG", "S")])
+@pytest.mark.parametrize("new_conformer", [False, True])
+def test_linked_anomer_keeps_reference_stereo_without_predicting_leaving_atoms(
+    tmp_path, openbind0, sugar, expected, new_conformer
+):
+    protein = atom_array_from_ccd_code("ASN")
+    protein = protein[(protein.element != "H") & (protein.atom_name != "OXT")]
+    protein.chain_id[:] = "A"
+    protein.res_id[:] = 1
+    ligand = atom_array_from_ccd_code(sugar)
+    ligand = ligand[(ligand.element != "H") & (ligand.atom_name != "O1")]
+    if new_conformer:
+        # A different chair from a linked-sugar ETKDG/UFF fixture, not model output.
+        coordinates = {
+            'C1': (6.141, -0.178, -0.266),
+            'C2': (6.475, 0.557, 1.063),
+            'C3': (6.796, -0.431, 2.205),
+            'C4': (7.733, -1.567, 1.741),
+            'C5': (7.308, -2.171, 0.377),
+            'C6': (6.164, -3.204, 0.47),
+            'C7': (7.411, 2.742, 0.14),
+            'C8': (8.572, 3.666, -0.031),
+            'N2': (7.574, 1.518, 0.87),
+            'O3': (5.599, -0.967, 2.706),
+            'O4': (9.07, -1.122, 1.705),
+            'O5': (7.08, -1.185, -0.623),
+            'O6': (6.589, -4.356, 1.148),
+            'O7': (6.297, 3.043, -0.365),
+        }
+        ligand.coord = np.array([coordinates[str(name)] for name in ligand.atom_name])
+    ligand.chain_id[:] = "B"
+    ligand.res_id[:] = 1
+    atoms = concatenate([protein, ligand])
+    left = np.flatnonzero((atoms.chain_id == "A") & (atoms.atom_name == "ND2"))[0]
+    right = np.flatnonzero((atoms.chain_id == "B") & (atoms.atom_name == "C1"))[0]
+    atoms.bonds.add_bond(left, right, BondType.SINGLE)
+    source = tmp_path / "anomer.cif"
+    atom_array_to_file(atoms, source, config=CIFWriteConfig(include_entity_categories=True))
+    result = annotated_cif_to_input(source, openbind0=openbind0, rng_seeds=(1,))
+    ccd = chemical_components.Ccd(user_ccd=result.user_ccd)
+    reference = rdkit_utils.mol_from_ccd_cif(ccd[result.ligands[0].ccd_ids[0]])
+    center = next(atom for atom in reference.GetAtoms() if atom.GetProp("atom_name") == "C1")
+    assert center.HasProp("_CIPCode") and center.GetProp("_CIPCode") == expected
+    assert center.GetTotalNumHs() == 1
+    batch = featurise_input(
+        result, ccd, buckets=(256,), ref_max_modified_date=datetime.date(2021, 9, 30),
+        fix_standalone_glycans=True, of3_weights=openbind0, openbind0=openbind0,
+    )[0]
+    mask = batch["pred_dense_atom_mask"] & (batch["asym_id"][:, None] == 2)
+    observed = {"".join(chr(int(c) + 32) for c in name).strip() for name in batch["ref_atom_name_chars"][mask]}
+    assert observed == set(ligand.atom_name)
+    assert (("A", 1, "ND2"), ("B", 1, "C1")) in result.bonded_atom_pairs

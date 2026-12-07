@@ -10,7 +10,7 @@ import dataclasses
 import gzip
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -21,17 +21,23 @@ from atomworks.constants import STANDARD_AA
 from atomworks.enums import ChainType
 from atomworks.io import CIFWriteConfig, atom_array_to_file, parse
 from atomworks.io.config import ParseConfig
+from atomworks.io.tools.rdkit import atom_array_to_rdkit
+from atomworks.io.utils.atom_array_plus import as_atom_array
+from atomworks.io.utils.ccd import atom_array_from_ccd_code, custom_ccd_residues, get_available_ccd_codes
 from atomworks.io.utils.annotator import ensure_annotations
 from atomworks.io.utils.bonds import hash_atom_array
 from biotite.structure import AtomArray, get_all_residue_positions
-from biotite.structure.io.pdbx import CIFCategory, CIFFile
+from biotite.structure.io.pdbx import CIFBlock, CIFCategory, CIFFile
 from biotite.structure.io.pdbx.convert import (
     PDBX_BOND_TYPE_TO_ORDER,
     PDBX_BOND_TYPE_TO_TYPE_ID,
 )
 from biotite.structure.residues import apply_residue_wise, residue_iter
 
+from rdkit import Chem
+
 from alphafold3.common import folding_input
+from alphafold3.data.tools import rdkit_utils
 from alphafold3.constants import chemical_components, residue_names
 
 _ATOMIZED_CODE_FORMAT = "L:{index}"
@@ -134,7 +140,7 @@ def _rename_residues_for_af3(atom_array: AtomArray) -> AtomArray:
     res_names = np.asarray(renamed.res_name).astype(object)
     existing_codes = set(np.unique(renamed.res_name).astype(str).tolist())
     code_by_graph: dict[str, str] = {}
-    graph_annotations = ("element", "atom_name")
+    graph_annotations = ("element", "atom_name", "res_name")
     if "charge" in renamed.get_annotation_categories():
         graph_annotations += ("charge",)
     next_index = 0
@@ -287,7 +293,98 @@ def _build_af3_template_dict(
     return template_dict or None
 
 
-def _build_user_ccd_string(atom_array: AtomArray) -> str | None:
+def _alias_reference_ccd(
+    residue: AtomArray,
+    template: AtomArray,
+    external_bonds: Mapping[tuple[str, int, str], int],
+) -> CIFBlock:
+    """Retain CCD stereochemical context and cap cut reference-fragment bonds."""
+    names = {str(name): i for i, name in enumerate(template.atom_name)}
+    context: dict[int, int] = {}
+    for name in residue.atom_name:
+        index = names[str(name)]
+        key = (str(residue.chain_id[0]), int(residue.res_id[0]), str(name))
+        if not external_bonds.get(key) or template.stereo[index] not in ("R", "S"):
+            continue
+        neighbors, _ = template.bonds.get_bonds(index)
+        todo = list(neighbors)
+        while todo:
+            neighbor = int(todo.pop())
+            if (neighbor in context or template.atom_name[neighbor] in residue.atom_name
+                    or template.element[neighbor] in ("H", "D")
+                    or not template.is_leaving_atom[neighbor]):
+                continue
+            context[neighbor] = index
+            todo.extend(template.bonds.get_bonds(neighbor)[0])
+    if context:
+        # Replacing a sugar's leaving O1 with H erases anomeric C1 stereo.
+        # Native declared-bond handling removes these atoms from prediction layouts.
+        extra = template[sorted(context)].copy()
+        observed = {str(name): i for i, name in enumerate(residue.atom_name)}
+        for center in set(context.values()):
+            neighbors, _ = template.bonds.get_bonds(center)
+            anchors = [center, *[int(i) for i in neighbors if str(template.atom_name[i]) in observed]]
+            fixed = residue.coord[[observed[str(template.atom_name[i])] for i in anchors]]
+            if len(anchors) < 3 or not np.isfinite(fixed).all():
+                raise ValueError("Missing local geometry for a stereogenic reference attachment")
+            transform = struc.superimpose(fixed, template.coord[anchors])
+            selected = np.array([context[i] == center for i in sorted(context)])
+            extra.coord[selected] = transform.apply(extra.coord[selected])
+        extra.chain_id[:] = residue.chain_id[0]
+        extra.res_id[:] = residue.res_id[0]
+        extra.res_name[:] = residue.res_name[0]
+        residue = struc.concatenate([as_atom_array(residue, suppress_loss_warnings=True), extra])
+        indices = {str(name): i for i, name in enumerate(residue.atom_name)}
+        for left, right, order in template.bonds.as_array():
+            left_name, right_name = str(template.atom_name[left]), str(template.atom_name[right])
+            if ((int(left) in context or int(right) in context)
+                    and left_name in indices and right_name in indices):
+                residue.bonds.add_bond(indices[left_name], indices[right_name], int(order))
+    mol = atom_array_to_rdkit(
+        residue, hydrogen_policy="keep", sanitize=False,
+        attempt_fixing_corrupted_molecules=False, set_coord=True,
+    )
+    for atom in mol.GetAtoms():
+        name = atom.GetProp("atom_name")
+        matches = np.flatnonzero(template.atom_name == name)
+        if len(matches) != 1:
+            raise ValueError(f"Ambiguous reference atom {template.res_name[0]}:{name}")
+        neighbors, orders = template.bonds.get_bonds(int(matches[0]))
+        caps = ~np.isin(template.atom_name[neighbors], residue.atom_name)
+        if np.any(~np.isin(orders[caps], (1, 2, 3))):
+            raise ValueError(f"Cannot cap cut aromatic reference bonds at {name}")
+        atom.SetNoImplicit(True)
+        atom.SetNumExplicitHs(int(orders[caps].sum()))
+    Chem.SanitizeMol(mol)
+    capped = False
+    for atom in mol.GetAtoms():
+        key = (str(residue.chain_id[0]), int(residue.res_id[0]), atom.GetProp("atom_name"))
+        count = min(atom.GetNumRadicalElectrons(), external_bonds.get(key, 0))
+        if count:
+            # Authored reaction products may already omit displaced CCD atoms/Hs.
+            # Restore only the valence exposed by cutting a declared covalent bond.
+            atom.SetNumExplicitHs(atom.GetNumExplicitHs() + count)
+            atom.SetNumRadicalElectrons(atom.GetNumRadicalElectrons() - count)
+            capped = True
+    if capped:
+        Chem.SanitizeMol(mol)
+    Chem.AssignStereochemistryFrom3D(mol)
+    # H coordinates retain tetrahedral orientation when the CCD is read again.
+    mol = Chem.AddHs(mol, addCoords=True)
+    ccd = rdkit_utils.mol_to_ccd_cif(mol, str(residue.res_name[0]))
+    reference = CIFFile.deserialize(ccd.to_string()).block
+    if context:
+        flags = dict(zip(template.atom_name, template.is_leaving_atom, strict=True))
+        reference["chem_comp_atom"]["pdbx_leaving_atom_flag"] = [
+            "Y" if flags.get(name, False) else "N"
+            for name in reference["chem_comp_atom"]["atom_id"].as_array(str)
+        ]
+    return reference
+
+
+def _build_user_ccd_string(
+    atom_array: AtomArray, alias_parents: Mapping[str, str] | None = None
+) -> str | None:
     """Build the user CCD string for AF3 from the input AtomArray.
 
     Anything that is not a standard polymer residue is added to the user CCD.
@@ -298,6 +395,7 @@ def _build_user_ccd_string(atom_array: AtomArray) -> str | None:
 
     Args:
         atom_array: Input structure as an AtomArray.
+        alias_parents: Original component codes for adapter-generated aliases.
 
     Returns:
         Multi-block CIF string for non-standard residues, or ``None``.
@@ -318,6 +416,16 @@ def _build_user_ccd_string(atom_array: AtomArray) -> str | None:
         res_name = res_array.res_name[0]
         user_ccd_arrays.setdefault(res_name, res_array)
 
+    external_bonds: dict[tuple[str, int, str], int] = {}
+    if alias_parents and atom_array.bonds is not None:
+        positions = get_all_residue_positions(atom_array)
+        for left, right, order in atom_array.bonds.as_array():
+            if positions[left] == positions[right] or order not in (1, 2, 3):
+                continue
+            for index in (left, right):
+                key = (str(atom_array.chain_id[index]), int(atom_array.res_id[index]), str(atom_array.atom_name[index]))
+                external_bonds[key] = external_bonds.get(key, 0) + int(order)
+
     config = CIFWriteConfig(
         include_entity_categories=True,
         id="user_ccd_entry",
@@ -329,6 +437,29 @@ def _build_user_ccd_string(atom_array: AtomArray) -> str | None:
         name: CIFFile.deserialize(atom_array_to_file(arr, config=config)).block
         for name, arr in user_ccd_arrays.items()
     }
+    with custom_ccd_residues(getattr(atom_array, "_custom_ccd_registry", {})):
+        available = get_available_ccd_codes()
+        for alias, parent in (alias_parents or {}).items():
+            if alias not in user_ccd_arrays or parent not in available:
+                continue
+            template = atom_array_from_ccd_code(parent)
+            # A heavy-only authored component does not authorize inferred Hs.
+            if not np.isin(template.element, ("H", "D")).any():
+                continue
+            reference = _alias_reference_ccd(user_ccd_arrays[alias], template, external_bonds)
+            original_atoms = user_ccd_cif_blocks[alias]["chem_comp_atom"]
+            reference_atoms = reference["chem_comp_atom"]
+            names = reference_atoms["atom_id"].as_array(str)
+            for field, column in original_atoms.items():
+                if field not in reference_atoms:
+                    values = dict(zip(
+                        original_atoms["atom_id"].as_array(str),
+                        column.as_array(str), strict=True,
+                    ))
+                    reference_atoms[field] = [values.get(name, "?") for name in names]
+            for category in ("chem_comp_atom", "chem_comp_bond"):
+                if category in reference:
+                    user_ccd_cif_blocks[alias][category] = reference[category]
 
     return _inject_empty_chem_comp_bond(CIFFile(user_ccd_cif_blocks).serialize())
 
@@ -510,7 +641,7 @@ def annotated_cif_to_input(
     parents = {
         code: original
         for code, original in zip(atoms.res_name, original_names, strict=True)
-        if code != original and original in STANDARD_AA
+        if code != original
     }
     if prepared_path is not None:
         prepared_path = Path(prepared_path)
@@ -540,14 +671,14 @@ def annotated_cif_to_input(
         paired_msa=None,
         unpaired_msa=msas,
         template=templates,
-        user_ccd=_build_user_ccd_string(atoms),
+        user_ccd=_build_user_ccd_string(atoms, parents),
         rng_seeds=rng_seeds,
     )
     # Atomization changes token chemistry, not the query's amino-acid sequence.
     for chain in fold_input.protein_chains:
         sequence = list(chain._sequence)
         for code, position in chain.ptms:
-            if code in parents:
+            if parents.get(code) in STANDARD_AA:
                 sequence[position - 1] = residue_names.PROTEIN_COMMON_THREE_TO_ONE[
                     parents[code]
                 ]
