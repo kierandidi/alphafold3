@@ -969,5 +969,7 @@ def test_declared_d_peptide_retains_component_and_native_atoms(tmp_path, openbin
         of3_weights=openbind0, openbind0=openbind0)[0]
     layout = features._unwrap(batch["token_atoms_layout"])
     mask = batch["pred_dense_atom_mask"]
-    assert set(layout.atom_name[mask]) == set(atoms.atom_name)
+    # Stock OpenBind omits terminal peptide OXT, including modified residues.
+    expected = set(atoms.atom_name) - ({"OXT"} if openbind0 else set())
+    assert set(layout.atom_name[mask]) == expected
     assert batch["is_protein"][batch["seq_mask"].astype(bool)].all()
