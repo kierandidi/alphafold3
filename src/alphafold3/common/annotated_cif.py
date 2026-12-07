@@ -374,14 +374,21 @@ def _alias_reference_ccd(
         Chem.SanitizeMol(mol)
     coords = mol.GetConformer().GetPositions()
     for stereo in Chem.FindPotentialStereo(mol):
-        if stereo.type != Chem.StereoType.Atom_Tetrahedral:
+        if stereo.type == Chem.StereoType.Atom_Tetrahedral:
+            centers = [stereo.centeredOn]
+        elif stereo.type == Chem.StereoType.Bond_Double:
+            bond = mol.GetBondWithIdx(stereo.centeredOn)
+            centers = [bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()]
+        else:
             continue
-        atom = mol.GetAtomWithIdx(stereo.centeredOn)
-        local = [atom.GetIdx(), *[a.GetIdx() for a in atom.GetNeighbors() if a.GetAtomicNum() > 1]]
-        if not np.isfinite(coords[local]).all():
+        local = set(centers)
+        for index in centers:
+            local.update(a.GetIdx() for a in mol.GetAtomWithIdx(index).GetNeighbors() if a.GetAtomicNum() > 1)
+        if not np.isfinite(coords[sorted(local)]).all():
+            names = ":".join(mol.GetAtomWithIdx(i).GetProp("atom_name") for i in centers)
             raise ValueError(
                 "Unresolved local coordinates cannot specify reference stereochemistry "
-                f"for {template.res_name[0]}:{atom.GetProp('atom_name')}"
+                f"for {template.res_name[0]}:{names}"
             )
     Chem.AssignStereochemistryFrom3D(mol)
     # H coordinates retain tetrahedral orientation when the CCD is read again.

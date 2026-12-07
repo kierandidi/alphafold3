@@ -700,3 +700,31 @@ def test_incomplete_standard_reference_preserves_native_chemistry(code, missing)
             np.testing.assert_array_equal(
                 actual[category][field].as_array(str), expected[category][field].as_array(str)
             )
+
+
+@pytest.mark.parametrize("code,missing", [
+    ("RET", None), ("REA", None), ("FUM", None),
+    ("RET", "C6"), ("RET", "C7"), ("RET", "C8"), ("REA", "C6"),
+    ("FUM", "C"), ("FUM", "C4"), ("FUM", "C5"), ("FUM", "C6"),
+])
+def test_alias_reference_rejects_unresolved_double_bond_stereo(code, missing):
+    template = atom_array_from_ccd_code(code)
+    atoms = template[template.element != "H"].copy()
+    atoms.res_name[:] = "L:1"
+    if missing is not None:
+        assert (atoms.atom_name == missing).any()
+        atoms.coord[atoms.atom_name == missing] = np.nan
+        with pytest.raises(ValueError, match="Unresolved local coordinates.*stereochemistry"):
+            _alias_reference_ccd(atoms, template, {})
+    else:
+        reference = _alias_reference_ccd(atoms, template, {})
+        actual = rdkit_utils.mol_from_ccd_cif({
+            f"_{name}.{key}": column.as_array(str).tolist()
+            for name, category in reference.items() for key, column in category.items()
+        })
+        expected = rdkit_utils.mol_from_ccd_cif(chemical_components.Ccd()[code])
+        def bond_stereo(mol):
+            return {tuple(sorted((bond.GetBeginAtom().GetProp("atom_name"),
+                                  bond.GetEndAtom().GetProp("atom_name")))): str(bond.GetStereo())
+                    for bond in mol.GetBonds()}
+        assert bond_stereo(actual) == bond_stereo(expected)
