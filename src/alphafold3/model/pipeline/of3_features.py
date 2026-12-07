@@ -461,7 +461,7 @@ def _of3_msa_rows(batch, fold_input=None):
 def _modified_restype_protein_unknown(
     batch: af3_features.BatchDict, fold_input: folding_input.Input
 ) -> af3_features.BatchDict:
-  """Use UNK for true modifications, retaining canonical types for model-only aliases."""
+  """Keep canonical residue types for explicit overrides and model-only aliases."""
   asym = np.asarray(batch['asym_id']).reshape(-1)
   resi = np.asarray(batch['residue_index']).reshape(-1)
   aatype = np.array(batch['aatype'])
@@ -472,9 +472,9 @@ def _modified_restype_protein_unknown(
     numbering = (fold_input.residue_numbering or {}).get(chain.id)
     for _code, residue in mods:
       rid = numbering[int(residue) - 1] if numbering is not None else int(residue)
-      restype = 20
-      if _code in aliases:
-        restype = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index(aliases[_code])
+      restype = residue_names.POLYMER_TYPES_ORDER_WITH_UNKNOWN_AND_GAP.get(
+          aliases.get(_code, _code), 20
+      )
       aatype[(asym == index + 1) & (resi == rid)] = restype
   batch['aatype'] = aatype
   return batch
