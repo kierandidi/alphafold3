@@ -1097,3 +1097,30 @@ def test_modified_nucleotide_atom_admission(tmp_path, openbind0, include_op3, co
         expected.add("OP3")
     assert set(layout.atom_name[batch["pred_dense_atom_mask"]]) == expected
     assert prepared.exists()
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+def test_modified_polymer_retains_nonleaving_oxt(tmp_path, openbind0):
+    from alphafold3.model import features
+
+    pieces = []
+    for index, code, absent in [(1, "IAS", "OD2"), (2, "ALA", "OXT")]:
+        atoms = atom_array_from_ccd_code(code)
+        atoms = atoms[(atoms.element != "H") & (atoms.atom_name != absent)]
+        atoms.chain_id[:] = "A"
+        atoms.res_id[:] = index
+        pieces.append(atoms)
+    atoms = concatenate(pieces)
+    left = np.flatnonzero((atoms.res_id == 1) & (atoms.atom_name == "CG")).item()
+    right = np.flatnonzero((atoms.res_id == 2) & (atoms.atom_name == "N")).item()
+    atoms.bonds.add_bond(left, right, BondType.SINGLE)
+    source = tmp_path / "isopeptide.cif"
+    atom_array_to_file(atoms, source, config=CIFWriteConfig(
+        include_entity_categories=True, extra_categories=explicit_bond_categories(atoms)))
+    inp = annotated_cif_to_input(source, openbind0=openbind0, rng_seeds=(1,))
+    batch = featurise_input(inp, chemical_components.Ccd(user_ccd=inp.user_ccd), buckets=(64,),
+        ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+        of3_weights=openbind0, openbind0=openbind0)[0]
+    layout = features._unwrap(batch["token_atoms_layout"])
+    names = set(layout.atom_name[batch["pred_dense_atom_mask"] & (layout.res_id == 1)])
+    assert names == set(pieces[0].atom_name)

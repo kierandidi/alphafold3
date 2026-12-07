@@ -540,11 +540,11 @@ def _validate_openbind_polymer_atoms(atoms: AtomArray, user_ccd: str | None) -> 
         leaving = {"OXT"} if residue.is_protein[0] else {"OP3", "O3P"}
         if code not in standard:
             entry = ccd.get(code) or {}
-            leaving |= {name for name, flag, element in zip(
+            leaving = {name for name, flag, element in zip(
                 entry.get("_chem_comp_atom.atom_id", ()),
                 entry.get("_chem_comp_atom.pdbx_leaving_atom_flag", ()),
                 entry.get("_chem_comp_atom.type_symbol", ()), strict=True,
-            ) if flag == "Y" and element != "H"}
+            ) if flag == "Y" and element != "H"} or leaving
         # The output contract already permits the native terminal peptide OXT omission.
         missing = leaving & set(residue.atom_name)
         terminal = atoms[np.flatnonzero(atoms.chain_id == residue.chain_id[0])[-1]]
