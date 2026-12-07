@@ -380,12 +380,12 @@ def _alias_reference_ccd(
 ) -> CIFBlock:
     """Retain CCD stereochemical context and cap cut reference-fragment bonds."""
     names = {str(name): i for i, name in enumerate(template.atom_name)}
-    if authored_reference:
-        residue = _complete_reference_geometry(residue, template)
     if str(template.res_name[0]) in STANDARD_AA and not np.isfinite(residue.coord).all():
         # Standard amino-acid identity specifies its reference stereochemistry.
         residue = residue.copy()
         residue.coord = template.coord[[names[str(name)] for name in residue.atom_name]].copy()
+    elif authored_reference:
+        residue = _complete_reference_geometry(residue, template)
     context: dict[int, int] = {}
     for name in residue.atom_name:
         index = names[str(name)]
