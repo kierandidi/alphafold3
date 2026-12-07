@@ -17,14 +17,13 @@ from typing import Any
 
 import biotite.structure as struc
 import numpy as np
-from atomworks.constants import STANDARD_AA, STANDARD_DNA, STANDARD_RNA
+from atomworks.constants import STANDARD_AA
 from atomworks.enums import ChainType
 from atomworks.io import CIFWriteConfig, atom_array_to_file, parse
 from atomworks.io.config import ParseConfig
 from atomworks.io.utils.annotator import ensure_annotations
-from atomworks.io.utils.atom_array import chain_identifier
 from atomworks.io.utils.bonds import hash_atom_array
-from biotite.structure import AtomArray, BondType, get_all_residue_positions
+from biotite.structure import AtomArray, get_all_residue_positions
 from biotite.structure.io.pdbx import CIFCategory, CIFFile
 from biotite.structure.io.pdbx.convert import (
     PDBX_BOND_TYPE_TO_ORDER,
@@ -46,32 +45,15 @@ _CHEM_COMP_BOND_EMPTY_LOOP = (
 
 
 def explicit_bond_categories(array: AtomArray) -> dict[str, dict[str, np.ndarray]]:
-    """Retain declared canonical backbone bonds when numbering gaps prevent inference."""
+    """Serialize actual inter-residue bonds without inferring or omitting canonical links."""
     if array.bonds is None:
         return {}
     left, right, order = array.bonds.as_array().T
     positions = get_all_residue_positions(array)
-    swap = positions[left] > positions[right]
-    left, right = np.where(swap, right, left), np.where(swap, left, right)
-    canonical = np.isin(array.res_name, STANDARD_AA + STANDARD_DNA + STANDARD_RNA)
-    instances = chain_identifier(array)
-    backbone = ((array.atom_name[left] == "C") & (array.atom_name[right] == "N")) | (
-        (array.atom_name[left] == "O3'") & (array.atom_name[right] == "P")
-    )
-    gaps = (
-        canonical[left]
-        & canonical[right]
-        & backbone
-        & (instances[left] == instances[right])
-        & (positions[right] == positions[left] + 1)
-        & (array.res_id[right] != array.res_id[left] + 1)
-        & np.isin(order, [BondType.ANY, BondType.SINGLE])
-    )
-    if not gaps.any():
-        return {}
-    # Extra categories replace generated categories, so retain every other link too.
     inter = positions[left] != positions[right]
     left, right, order = left[inter], right[inter], order[inter]
+    if not len(left):
+        return {}
     columns = {
         "id": np.arange(1, len(left) + 1),
         "conn_type_id": np.array([PDBX_BOND_TYPE_TO_TYPE_ID[o] for o in order]),

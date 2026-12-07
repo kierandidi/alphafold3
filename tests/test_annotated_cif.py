@@ -412,3 +412,53 @@ def test_declared_backbone_bond_survives_numbering_gaps(
     original = parse(path, config=config)["asym_unit"][0]
     loaded = parse(prepared, config=config)["asym_unit"][0]
     assert loaded.bonds.as_set() == original.bonds.as_set()
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+def test_canonical_inter_chain_bond_reaches_prepared_and_native_inputs(
+    tmp_path, openbind0
+):
+    pieces = []
+    for i, chain_id in enumerate(("A", "B")):
+        atoms = residue("ALA")
+        atoms = atoms[(atoms.element != "H") & (atoms.atom_name != "OXT")]
+        atoms.chain_id[:] = chain_id
+        atoms.res_id[:] = 1
+        atoms.coord += i * 4
+        pieces.append(atoms)
+    atoms = concatenate(pieces)
+    c = np.flatnonzero((atoms.chain_id == "A") & (atoms.atom_name == "C"))[0]
+    n = np.flatnonzero((atoms.chain_id == "B") & (atoms.atom_name == "N"))[0]
+    atoms.bonds.add_bond(c, n, BondType.SINGLE)
+    source = tmp_path / "cross_chain.cif"
+    atom_array_to_file(
+        atoms, source, config=CIFWriteConfig(include_entity_categories=True)
+    )
+    cif = CIFFile.read(source)
+    cif.block["struct_conn"] = CIFCategory(
+        {
+            "id": ["cross_chain"],
+            "conn_type_id": ["covale"],
+            "pdbx_value_order": ["sing"],
+            "ptnr1_label_asym_id": ["A"],
+            "ptnr1_label_seq_id": [1],
+            "ptnr1_label_comp_id": ["ALA"],
+            "ptnr1_label_atom_id": ["C"],
+            "ptnr2_label_asym_id": ["B"],
+            "ptnr2_label_seq_id": [1],
+            "ptnr2_label_comp_id": ["ALA"],
+            "ptnr2_label_atom_id": ["N"],
+        }
+    )
+    cif.write(source)
+    prepared = tmp_path / "prepared.cif"
+    result = annotated_cif_to_input(
+        source, rng_seeds=(1,), openbind0=openbind0, prepared_path=prepared
+    )
+    assert result.bonded_atom_pairs == ((("A", 1, "C"), ("B", 1, "N")),)
+    config = ParseConfig.from_preset(
+        "minimal", add_bond_types_from_struct_conn=("covale", "disulf", "metalc")
+    )
+    original = parse(source, config=config)["asym_unit"][0]
+    loaded = parse(prepared, config=config)["asym_unit"][0]
+    assert loaded.bonds.as_set() == original.bonds.as_set()
