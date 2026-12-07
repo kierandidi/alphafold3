@@ -175,7 +175,7 @@ def _rename_residues_for_af3(atom_array: AtomArray) -> AtomArray:
     return renamed
 
 
-def amide_leaving_atom(atoms: AtomArray, carbon: int, nitrogen: int) -> str | None:
+def _amide_leaving_atom(atoms: AtomArray, carbon: int, nitrogen: int) -> str | None:
     """Identify a parent amide nitrogen replaced in the supplied covalent product."""
     if atoms.res_name[carbon] not in STANDARD_AA or (atoms.element[carbon], atoms.element[nitrogen]) != ("C", "N"):
         return None
@@ -214,7 +214,7 @@ def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> At
         if positions[i] == positions[j]:
             continue
         if bond_type == 1 and (
-            amide_leaving_atom(atom_array, int(i), int(j)) or amide_leaving_atom(atom_array, int(j), int(i))
+            _amide_leaving_atom(atom_array, int(i), int(j)) or _amide_leaving_atom(atom_array, int(j), int(i))
         ):
             targets.update((str(atom_array.chain_id[k]), int(atom_array.res_id[k]))
                            for k in (i, j) if atom_array.res_name[k] in STANDARD_AA)
