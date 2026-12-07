@@ -23,7 +23,9 @@ from atomworks.io import CIFWriteConfig, atom_array_to_file, parse
 from atomworks.io.config import ParseConfig
 from atomworks.io.tools.rdkit import atom_array_to_rdkit
 from atomworks.io.utils.atom_array_plus import as_atom_array
-from atomworks.io.utils.ccd import atom_array_from_ccd_code, custom_ccd_residues, get_available_ccd_codes
+from atomworks.io.utils.ccd import (
+    atom_array_from_bundled_ccd_code, atom_array_from_ccd_code, custom_ccd_residues, get_available_ccd_codes,
+)
 from atomworks.io.utils.annotator import ensure_annotations
 from atomworks.io.utils.bonds import hash_atom_array
 from biotite.structure import AtomArray, get_all_residue_positions
@@ -173,11 +175,33 @@ def _rename_residues_for_af3(atom_array: AtomArray) -> AtomArray:
     return renamed
 
 
-def _atomize_ligand_bonded_residues(atom_array: AtomArray) -> AtomArray:
-    """Give a custom CCD code to standard residues covalently bonded to a non-polymer.
+def _amide_leaving_atom(atoms: AtomArray, carbon: int, nitrogen: int) -> str | None:
+    """Identify a parent amide nitrogen replaced in the supplied covalent product."""
+    if atoms.res_name[carbon] not in STANDARD_AA or (atoms.element[carbon], atoms.element[nitrogen]) != ("C", "N"):
+        return None
+    neighbors, orders = atoms.bonds.get_bonds(carbon)
+    if orders.sum() != 4 or not ((atoms.element[neighbors] == "O") & (orders == 2)).any():
+        return None
+    template = atom_array_from_bundled_ccd_code(str(atoms.res_name[carbon]))
+    template = template[~np.isin(template.element, ("H", "D", "T"))]
+    center = np.flatnonzero(template.atom_name == atoms.atom_name[carbon])
+    if len(center) != 1:
+        return None
+    neighbors, orders = template.bonds.get_bonds(int(center[0]))
+    same_residue = (atoms.chain_id == atoms.chain_id[carbon]) & (atoms.res_id == atoms.res_id[carbon])
+    present = set(atoms.atom_name[same_residue])
+    missing = [str(template.atom_name[i]) for i, order in zip(neighbors, orders, strict=True)
+               if order == 1 and template.element[i] == "N" and len(template.bonds.get_bonds(int(i))[0]) == 1
+               and template.atom_name[i] not in present]
+    if len(missing) > 1:
+        raise ValueError("Ambiguous replaced amide nitrogen")
+    return missing[0] if missing else None
 
-    OpenFold3 tokenizes those per atom; a custom code is the only lever AF3 exposes.
-    Returns a copy, or the input if there are none.
+
+def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> AtomArray:
+    """Assign custom CCD codes to linked products requiring atom-level representation.
+
+    Both families need reacted amides; OpenBind also atomizes ligand-linked residues.
     """
     if atom_array.bonds is None:
         return atom_array
@@ -185,8 +209,16 @@ def _atomize_ligand_bonded_residues(atom_array: AtomArray) -> AtomArray:
     is_polymer = atom_array.is_protein | atom_array.is_nucleic_acid
 
     targets: set[tuple[str, int]] = set()
-    for i, j, _bond_type in atom_array.bonds.as_array():
-        if is_polymer[i] == is_polymer[j]:
+    positions = get_all_residue_positions(atom_array)
+    for i, j, bond_type in atom_array.bonds.as_array():
+        if positions[i] == positions[j]:
+            continue
+        if bond_type == 1 and (
+            _amide_leaving_atom(atom_array, int(i), int(j)) or _amide_leaving_atom(atom_array, int(j), int(i))
+        ):
+            targets.update((str(atom_array.chain_id[k]), int(atom_array.res_id[k]))
+                           for k in (i, j) if atom_array.res_name[k] in STANDARD_AA)
+        if not ligand_bonds or is_polymer[i] == is_polymer[j]:
             continue
         polymer_idx = i if is_polymer[i] else j
         # Non-standard residues are already atomized by AF3, so leave their identity alone.
@@ -357,8 +389,14 @@ def _alias_reference_ccd(
         caps = ~np.isin(template.atom_name[neighbors], residue.atom_name)
         if np.any(~np.isin(orders[caps], (1, 2, 3))):
             raise ValueError(f"Cannot cap cut aromatic reference bonds at {name}")
+        hydrogens = int(orders[caps].sum())
+        key = (str(residue.chain_id[0]), int(residue.res_id[0]), name)
+        if (atom.GetSymbol() == "N" and atom.GetFormalCharge() == 0 and external_bonds.get(key)
+                and all(bond.GetBondType() == Chem.BondType.SINGLE for bond in atom.GetBonds())):
+            # A reacted neutral amine cannot inherit the protonated parent's valence.
+            hydrogens = min(hydrogens, max(0, 3 - atom.GetDegree()))
         atom.SetNoImplicit(True)
-        atom.SetNumExplicitHs(int(orders[caps].sum()))
+        atom.SetNumExplicitHs(hydrogens)
     Chem.SanitizeMol(mol)
     capped = False
     for atom in mol.GetAtoms():
@@ -519,7 +557,7 @@ def build_fold_input_from_cif(
         _resolve_path_or_string(user_ccd) if user_ccd is not None else None
     )
     ccd = chemical_components.Ccd(user_ccd=user_ccd_string)
-    fold_input = folding_input.Input.from_mmcif(cif_string, ccd=ccd)
+    fold_input = folding_input.Input.from_mmcif(cif_string, ccd=ccd, strict_polymer_types=True)
     replacements: dict[str, Any] = {"name": cif_name, "user_ccd": user_ccd_string}
     if rng_seeds is not None:
         replacements["rng_seeds"] = tuple(int(seed) for seed in rng_seeds)
@@ -658,8 +696,7 @@ def annotated_cif_to_input(
     templates = _build_af3_template_dict(atoms, selected)
     original_names = atoms.res_name
     atoms = _rename_residues_for_af3(atoms)
-    if openbind0:
-        atoms = _atomize_ligand_bonded_residues(atoms)
+    atoms = _atomize_linked_residues(atoms, ligand_bonds=openbind0)
     parents = {
         code: original
         for code, original in zip(atoms.res_name, original_names, strict=True)

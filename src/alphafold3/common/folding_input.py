@@ -1356,7 +1356,10 @@ class Input:
     )
 
   @classmethod
-  def from_mmcif(cls, mmcif_str: str, ccd: chemical_components.Ccd) -> Self:
+  def from_mmcif(
+      cls, mmcif_str: str, ccd: chemical_components.Ccd, *,
+      strict_polymer_types: bool = False,
+  ) -> Self:
     """Loads the input from an mmCIF string.
 
     WARNING: Since rng seeds are not stored in mmCIFs, an rng seed is sampled
@@ -1365,6 +1368,8 @@ class Input:
     Args:
       mmcif_str: The mmCIF string.
       ccd: The chemical components dictionary.
+      strict_polymer_types: Preserve declared D-peptides,
+        rejecting any other polymer type unsupported by the input classes.
 
     Returns:
       The input in an Input format.
@@ -1381,9 +1386,8 @@ class Input:
         fix_unknown_dna=True,
         # Do not include water molecules.
         include_water=False,
-        # Do not include things like DNA/RNA hybrids. This will be changed once
-        # we have a way of handling these in the AlphaFold 3 input format.
-        include_other=False,
+        # The annotated converter preserves declared polymer chemistry explicitly.
+        include_other=strict_polymer_types,
         # Include the specific bonds defined in the mmCIF bond table, e.g.
         # covalent bonds for PTMs.
         include_bonds=True,
@@ -1455,7 +1459,9 @@ class Input:
         if chain_res_ids != list(range(1, len(chain_res_ids) + 1)):
           residue_numbering[chain_id] = chain_res_ids
 
-        if chain_type == mmcif_names.PROTEIN_CHAIN:
+        if chain_type == mmcif_names.PROTEIN_CHAIN or (
+            strict_polymer_types and chain_type == mmcif_names.POLYPEPTIDE_D_CHAIN
+        ):
           chains.append(
               ProteinChain(id=chain_id, sequence=sequence, ptms=modifications)
           )
@@ -1470,6 +1476,10 @@ class Input:
               DnaChain(
                   id=chain_id, sequence=sequence, modifications=modifications
               )
+          )
+        elif strict_polymer_types:
+          raise ValueError(
+              f'Unsupported polymer type {chain_type!r} in chain {chain_id}'
           )
 
     bonded_atom_pairs = []
