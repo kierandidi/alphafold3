@@ -125,19 +125,41 @@ jax.tree_util.register_dataclass(
 )
 
 
+def equivalent_residue_aliases(
+    aliases: Sequence[tuple[str, str]], ccd: chemical_components.Ccd
+) -> dict[str, str]:
+  """Group generated protein aliases by named atoms and exact reference chemistry."""
+  representatives = {}
+  result = {}
+  for alias, parent in aliases:
+    if parent not in residue_names.PROTEIN_TYPES:
+      continue
+    mol = rdkit_utils.mol_from_ccd_cif(ccd[alias])
+    names = tuple(sorted(atom.GetProp('atom_name') for atom in mol.GetAtoms()))
+    indices = {name: index + 1 for index, name in enumerate(names)}
+    for atom in mol.GetAtoms():
+      atom.SetAtomMapNum(indices[atom.GetProp('atom_name')])
+    key = (parent, names, Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True))
+    result[alias] = representatives.setdefault(key, alias)
+  return result
+
+
 def _compute_asym_entity_and_sym_id(
     all_tokens: atom_layout.AtomLayout,
+    entity_aliases: Mapping[str, str] | None = None,
 ) -> Chains:
   """Compute asym_id, entity_id and sym_id.
 
   Args:
     all_tokens: atom layout containing a representative atom for each token.
+    entity_aliases: Equivalent residue names used only for entity comparison.
 
   Returns:
     A Chains object
   """
 
   # Find identical sequences and assign entity_id and sym_id to every chain.
+  entity_aliases = entity_aliases or {}
   seq_to_entity_id_sym_id = {}
   seen_chain_ids = set()
   chain_ids = []
@@ -148,7 +170,8 @@ def _compute_asym_entity_and_sym_id(
     if chain_id not in seen_chain_ids:
       asym_id = len(seen_chain_ids) + 1
       seen_chain_ids.add(chain_id)
-      seq = ','.join(all_tokens.res_name[all_tokens.chain_id == chain_id])  # pyrefly: ignore[unsupported-operation]
+      seq = tuple(entity_aliases.get(name, name)
+                  for name in all_tokens.res_name[all_tokens.chain_id == chain_id])
       if seq not in seq_to_entity_id_sym_id:
         entity_id = len(seq_to_entity_id_sym_id) + 1
         sym_id = 1
@@ -944,6 +967,7 @@ class TokenFeatures:
       cls,
       all_tokens: atom_layout.AtomLayout,
       padding_shapes: PaddingShapes,
+      entity_aliases: Mapping[str, str] | None = None,
   ) -> Self:
     """Compute the per-token features."""
 
@@ -971,7 +995,7 @@ class TokenFeatures:
     aatype = np.array(aatype, dtype=np.int32)
 
     mask = np.ones(all_tokens.shape[0], dtype=bool)
-    chains = _compute_asym_entity_and_sym_id(all_tokens)
+    chains = _compute_asym_entity_and_sym_id(all_tokens, entity_aliases)
     m = dict(zip(chains.chain_id, chains.asym_id))
     asym_id = np.array([m[c] for c in all_tokens.chain_id], dtype=np.int32)
 
