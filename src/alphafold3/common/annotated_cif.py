@@ -644,18 +644,10 @@ def annotated_cif_to_input(
     # (e.g. a glycan-linked ASN) must not turn a standard template residue into UNK.
     resolved = np.isfinite(atoms.coord).all(axis=1)
     selected = np.isfinite(targets).all(axis=1)
-    bounds = struc.get_residue_starts(atoms, add_exclusive_stop=True)
-    retained = np.repeat(np.logical_or.reduceat(resolved, bounds[:-1]), np.diff(bounds))
-    if np.any(selected & ~retained):
-        raise ValueError(
-            "Coordinate targets refer to fully unresolved residues excluded from model input"
-        )
-    # Saved target coordinates do not require live coordinates for the same atom.
-    template_atoms = atoms[resolved | selected]
-    selected = np.isfinite(
-        template_atoms.get_annotation("condition_coordinate_1_atom")
-    ).all(axis=1)
-    templates = _build_af3_template_dict(template_atoms, selected)
+    if not resolved.any():
+        raise ValueError("The fully unresolved input has no atom sites for the CIF parser")
+    # Query indices include unresolved residues; only selected atoms enter templates.
+    templates = _build_af3_template_dict(atoms, selected)
     original_names = atoms.res_name
     atoms = _rename_residues_for_af3(atoms)
     if openbind0:
@@ -678,19 +670,52 @@ def annotated_cif_to_input(
             ),
         )
     user_ccd = _build_user_ccd_string(atoms, parents)
-    atoms = atoms[np.isfinite(atoms.coord).all(axis=1)]
     atoms.set_annotation("occupancy", np.ones(len(atoms)))
     atoms.set_annotation("b_factor", np.zeros(len(atoms)))
     if "entity_id" in atoms.get_annotation_categories():
         atoms.del_annotation("entity_id")
-    fold_input = build_fold_input_from_cif(
-        cif_string=atom_array_to_file(
-            atoms.copy(),
-            config=CIFWriteConfig(
-                id=name or path.stem, include_entity_categories=True,
-                extra_categories=explicit_bond_categories(atoms)
-            ),
+    cif = CIFFile.deserialize(atom_array_to_file(
+        atoms.copy(),
+        config=CIFWriteConfig(
+            id=name or path.stem, include_entity_categories=True,
+            extra_categories=explicit_bond_categories(atoms),
         ),
+    ))
+    # Retain full polymer sequence metadata while omitting unobserved atom sites.
+    sites = cif.block["atom_site"]
+    chain_entities = dict(zip(
+        sites["label_asym_id"].as_array(str), sites["label_entity_id"].as_array(str), strict=True,
+    ))
+    cif.block["struct_asym"] = CIFCategory({
+        "id": list(chain_entities), "entity_id": list(chain_entities.values()),
+    })
+    polymer_entities = cif.block["entity_poly"]["entity_id"].as_array(str) if "entity_poly" in cif.block else []
+    nonpoly = ~np.isin(sites["label_entity_id"].as_array(str), polymer_entities)
+    if nonpoly.any():
+        # Match native parsing's temporary scheme for single/multi-residue ligands,
+        # using the full input to retain unobserved residues and author insertions.
+        fields = ("label_asym_id", "label_comp_id", "auth_seq_id", "pdbx_PDB_ins_code", "auth_asym_id")
+        records = list(dict.fromkeys(zip(*(sites[k].as_array(str)[nonpoly] for k in fields), strict=True)))
+        cif.block["pdbx_nonpoly_scheme"] = CIFCategory(dict(zip(
+            ("asym_id", "mon_id", "pdb_seq_num", "pdb_ins_code", "pdb_strand_id"),
+            zip(*records, strict=True), strict=True,
+        )))
+    keep = resolved[sites["atom_array_index"].as_array(int)]
+    cif.block["atom_site"] = CIFCategory({key: column.as_array()[keep] for key, column in sites.items()})
+    requested_bonds = None
+    if not resolved.all() and "struct_conn" in cif.block:
+        # The structure parser requires observed endpoints. Native Input bonds
+        # can instead refer to any atom in the complete sequence's CCD layout.
+        links = cif.block["struct_conn"]
+        endpoints = [list(zip(
+            map(str, links[f"ptnr{i}_label_asym_id"].as_array(str)),
+            map(int, links[f"ptnr{i}_label_seq_id"].as_array(int)),
+            map(str, links[f"ptnr{i}_label_atom_id"].as_array(str)), strict=True,
+        )) for i in (1, 2)]
+        requested_bonds = tuple(zip(*endpoints, strict=True))
+        del cif.block["struct_conn"]
+    fold_input = build_fold_input_from_cif(
+        cif_string=cif.serialize(),
         cif_name=name or path.stem,
         paired_msa=None,
         unpaired_msa=msas,
@@ -698,6 +723,21 @@ def annotated_cif_to_input(
         user_ccd=user_ccd,
         rng_seeds=rng_seeds,
     )
+    missing_chains = set(atoms.chain_id) - {chain.id for chain in fold_input.chains}
+    if missing_chains:
+        raise ValueError(f"CIF conversion cannot represent chains with unsupported types: {sorted(map(str, missing_chains))}")
+    if requested_bonds is not None:
+        # Native ligand residues use 1..N even when source author IDs differ.
+        ligand_numbering = {
+            chain.id: {int(res_id): i + 1 for i, res_id in enumerate(dict.fromkeys(
+                atoms.res_id[atoms.chain_id == chain.id]
+            ))} for chain in fold_input.ligands
+        }
+        requested_bonds = tuple(tuple(
+            (chain, ligand_numbering.get(chain, {}).get(res_id, res_id), atom)
+            for chain, res_id, atom in pair
+        ) for pair in requested_bonds)
+        fold_input = dataclasses.replace(fold_input, bonded_atom_pairs=requested_bonds)
     # Atomization changes token chemistry, not the query's amino-acid sequence.
     for chain in fold_input.protein_chains:
         sequence = list(chain._sequence)

@@ -18,7 +18,7 @@ from biotite.structure.info import residue
 from biotite.structure.io.pdbx import CIFCategory, CIFFile
 
 from alphafold3.common.annotated_cif import (
-    annotated_cif_to_input, _build_user_ccd_string, _alias_reference_ccd,
+    annotated_cif_to_input, _build_user_ccd_string, _alias_reference_ccd, explicit_bond_categories,
 )
 from alphafold3.common import folding_input
 from alphafold3 import structure
@@ -119,8 +119,8 @@ def test_prepared_snapshot_preserves_unresolved_atoms(annotated_input, tmp_path)
     assert len(atoms) == sites.row_count
     np.testing.assert_array_equal(atoms.res_id, sites["auth_seq_id"].as_array(int))
     assert np.isnan(atoms.coord[missing]).all()
-    assert result.protein_chains[0].sequence == "AA"
-    assert list(result.residue_numbering["A"]) == [3, 9]
+    assert result.protein_chains[0].sequence == "AGA"
+    assert list(result.residue_numbering["A"]) == [3, 6, 9]
 
 
 @pytest.mark.parametrize("openbind0", [False, True])
@@ -160,7 +160,7 @@ def test_saved_targets_survive_unresolved_live_atoms(
     assert np.isnan(atoms.coord[missing]).all()
 
 
-def test_target_on_excluded_unresolved_residue_is_rejected(annotated_input):
+def test_target_on_unresolved_residue_keeps_full_query(annotated_input):
     path, _ = annotated_input
     cif = CIFFile.read(path)
     sites = cif.block["atom_site"]
@@ -170,8 +170,10 @@ def test_target_on_excluded_unresolved_residue_is_rejected(annotated_input):
         coordinates[missing] = np.nan
         sites[f"Cartn_{axis}"] = coordinates
     cif.write(path)
-    with pytest.raises(ValueError, match="unresolved residues"):
-        annotated_cif_to_input(path)
+    result = annotated_cif_to_input(path)
+    (chain,) = result.protein_chains
+    assert chain.sequence == "AGA"
+    assert chain.templates[0].query_to_template_map == {0: 0, 2: 2}
 
 
 @pytest.mark.parametrize("selected_residues", [(3, 6), (6,), (3, 9)])
@@ -829,3 +831,160 @@ def test_entity_alias_equivalence_retains_chemical_distinctions(change):
     ccd = chemical_components.Ccd(user_ccd="\n".join(components))
     aliases = features.equivalent_residue_aliases((("L:1", "ALA"), ("L:2", "ALA")), ccd)
     assert (aliases["L:1"] == aliases["L:2"]) == (change in ("none", "translation"))
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("missing", [3, 6, 9])
+def test_unresolved_residue_preserves_sequence_msa_and_template_indices(annotated_input, openbind0, missing):
+    path, _ = annotated_input
+    cif = CIFFile.read(path)
+    sites = cif.block["atom_site"]
+    mask = sites["auth_seq_id"].as_array(int) == missing
+    for axis in "xyz":
+        values = sites[f"Cartn_{axis}"].as_array(float)
+        values[mask] = np.nan
+        sites[f"Cartn_{axis}"] = values
+    cif.write(path)
+    result = annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
+    (chain,) = result.protein_chains
+    assert chain.sequence == "AGA"
+    assert chain.unpaired_msa == ">query\nAGA\n"
+    assert list(result.residue_numbering["A"]) == [3, 6, 9]
+    assert chain.templates[0].query_to_template_map == {0: 0, 2: 2}
+    batch = featurise_input(result, chemical_components.Ccd(user_ccd=result.user_ccd), buckets=(32,),
+        ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+        of3_weights=openbind0, openbind0=openbind0)[0]
+    assert int(batch["pred_dense_atom_mask"].sum()) == (14 if openbind0 else 15)
+
+
+def test_fully_unresolved_input_rejects_before_native_conversion(annotated_input):
+    path, _ = annotated_input
+    cif = CIFFile.read(path)
+    for axis in "xyz":
+        cif.block["atom_site"][f"Cartn_{axis}"] = np.full(cif.block["atom_site"].row_count, np.nan)
+    cif.write(path)
+    with pytest.raises(ValueError, match="fully unresolved"):
+        annotated_cif_to_input(path)
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("numbering", [(1, 2), (3, 9)])
+@pytest.mark.parametrize("missing_index", [0, 1])
+def test_unresolved_disulfide_endpoint_keeps_declared_links(tmp_path, openbind0, numbering, missing_index):
+    pieces = []
+    for position in numbering:
+        atoms = residue("CYS")
+        atoms = atoms[(atoms.element != "H") & (atoms.atom_name != "OXT")]
+        atoms.chain_id[:] = "A"
+        atoms.res_id[:] = position
+        if position == numbering[missing_index]:
+            atoms.coord[:] = np.nan
+        pieces.append(atoms)
+    atoms = concatenate(pieces)
+    sulphurs = np.flatnonzero(atoms.atom_name == "SG")
+    atoms.bonds.add_bond(*sulphurs, BondType.SINGLE)
+    carbon = np.flatnonzero((atoms.res_id == numbering[0]) & (atoms.atom_name == "C"))[0]
+    nitrogen = np.flatnonzero((atoms.res_id == numbering[1]) & (atoms.atom_name == "N"))[0]
+    atoms.bonds.add_bond(carbon, nitrogen, BondType.SINGLE)
+    path = tmp_path / "disulfide.cif"
+    atom_array_to_file(atoms, path, config=CIFWriteConfig(
+        include_entity_categories=True, extra_categories=explicit_bond_categories(atoms)))
+    result = annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
+    assert result.protein_chains[0].sequence == "CC"
+    assert (("A", numbering[0], "SG"), ("A", numbering[1], "SG")) in result.bonded_atom_pairs
+    assert (("A", numbering[0], "C"), ("A", numbering[1], "N")) in result.bonded_atom_pairs
+    restored = folding_input.Input.from_json(result.to_json())
+    assert (("A", 1, "SG"), ("A", 2, "SG")) in restored.bonded_atom_pairs
+    batch = featurise_input(result, chemical_components.Ccd(user_ccd=result.user_ccd), buckets=(32,),
+        ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+        of3_weights=openbind0, openbind0=openbind0)[0]
+    assert int(batch["pred_dense_atom_mask"].sum()) == (12 if openbind0 else 13)
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+def test_unresolved_link_uses_native_ligand_residue_numbering(tmp_path, openbind0):
+    protein = atom_array_from_ccd_code("HIS")
+    protein = protein[(protein.element != "H") & (protein.atom_name != "OXT")]
+    protein.chain_id[:] = "A"
+    protein.res_id[:] = 9
+    protein.coord[protein.atom_name == "NE2"] = np.nan
+    metal = atom_array_from_ccd_code("ZN")
+    metal.chain_id[:] = "Z"
+    metal.res_id[:] = 45
+    atoms = concatenate([protein, metal])
+    nitrogen = np.flatnonzero(atoms.atom_name == "NE2")[0]
+    zinc = np.flatnonzero(atoms.element == "ZN")[0]
+    atoms.bonds.add_bond(nitrogen, zinc, BondType.COORDINATION)
+    path = tmp_path / "coordination.cif"
+    atom_array_to_file(atoms, path, config=CIFWriteConfig(
+        include_entity_categories=True, extra_categories=explicit_bond_categories(atoms)))
+    result = annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
+    assert (("A", 9, "NE2"), ("Z", 1, "ZN")) in result.bonded_atom_pairs
+    restored = folding_input.Input.from_json(result.to_json())
+    assert (("A", 1, "NE2"), ("Z", 1, "ZN")) in restored.bonded_atom_pairs
+    native = result.to_structure(chemical_components.Ccd(user_ccd=result.user_ccd))
+    left, right = native.bonds.get_atom_indices(native.atom_key)
+    assert len(left) == len(right) == 1
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("codes", [("ALA", "GLY"), ("DA", "DC"), ("C", "G"), ("NAG",), ("NAG", "NAG"), ("MG",)])
+@pytest.mark.parametrize("missing_chain", ["A", "B"])
+def test_unobserved_chain_retains_full_native_features(tmp_path, openbind0, codes, missing_chain):
+    pieces = []
+    for chain, sequence in [("A", ("ALA", "GLY")), ("B", codes)]:
+        for index, code in enumerate(sequence):
+            atoms = atom_array_from_ccd_code(code)
+            atoms = atoms[(atoms.element != "H") & ~np.isin(atoms.atom_name, ["OXT", "OP3", "O3P"])]
+            atoms.chain_id[:] = chain
+            atoms.res_id[:] = index * 3 + 7
+            atoms.ins_code[:] = "A" if index == 0 else "B"
+            if code == "MG":
+                # Monatomic CCD entries have no ideal geometry; define the fixture's position.
+                atoms.coord[:] = 0
+            atoms.coord += [index * 5, 20 if chain == "B" else 0, 0]
+            pieces.append(atoms)
+    atoms = concatenate(pieces)
+    expected = None
+    for missing in (False, True):
+        current = atoms.copy()
+        if missing:
+            current.coord[current.chain_id == missing_chain] = np.nan
+        path = tmp_path / ("missing.cif" if missing else "observed.cif")
+        atom_array_to_file(current, path, config=CIFWriteConfig(include_entity_categories=True))
+        inp = annotated_cif_to_input(path, name="missing_chain", openbind0=openbind0, rng_seeds=(1,))
+        assert {c.id for c in inp.chains} == {"A", "B"}
+        batch = featurise_input(inp, chemical_components.Ccd(user_ccd=inp.user_ccd), buckets=(64,),
+            ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+            of3_weights=openbind0, openbind0=openbind0)[0]
+        numeric = {k: np.asarray(v) for k, v in batch.items()
+                   if hasattr(v, "shape") and np.asarray(v).dtype.kind in "biufc"}
+        if expected is None:
+            expected = numeric
+        else:
+            assert numeric.keys() == expected.keys()
+            for key in numeric:
+                np.testing.assert_array_equal(numeric[key], expected[key], err_msg=key)
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+def test_unrepresentable_chain_rejects_instead_of_returning_partial_input(tmp_path, openbind0):
+    from atomworks.enums import ChainType
+
+    pieces = []
+    for chain, code, position, kind in [
+        ("A", "ALA", 1, ChainType.POLYPEPTIDE_L),
+        ("B", "DA", 1, ChainType.DNA_RNA_HYBRID),
+        ("B", "C", 2, ChainType.DNA_RNA_HYBRID),
+    ]:
+        atoms = atom_array_from_ccd_code(code)
+        atoms = atoms[(atoms.element != "H") & ~np.isin(atoms.atom_name, ["OXT", "OP3", "O3P"])]
+        atoms.chain_id[:] = chain
+        atoms.res_id[:] = position
+        atoms.set_annotation("chain_type", np.full(len(atoms), int(kind)))
+        pieces.append(atoms)
+    path = tmp_path / "unsupported_chain.cif"
+    atom_array_to_file(concatenate(pieces), path, config=CIFWriteConfig(include_entity_categories=True))
+    with pytest.raises(ValueError, match="unsupported types.*B"):
+        annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
+
