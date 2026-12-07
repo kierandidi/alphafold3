@@ -498,9 +498,14 @@ class StructureCleaningTest(test_utils.StructureTestCase):
       self.assertEqual(clean_struc_unfixed.filter(atom_name='O1').num_atoms, 0)
 
     with self.subTest('clean_struc_fixed_atoms'):
-      # Only 5 O1s are removed (kept for the standalone NAG).
-      self.assertEqual(clean_struc_fixed.num_atoms, 109)
-      self.assertEqual(clean_struc_fixed.filter(atom_name='O1').num_atoms, 1)
+      # Keep O1 on the standalone NAG and the reducing end of chain D.
+      # Both glycans linked to A's ND2 must still lose their C1 leaving atom.
+      self.assertEqual(clean_struc_fixed.num_atoms, 110)
+      oxygens = clean_struc_fixed.filter(atom_name='O1')
+      self.assertCountEqual(
+          list(zip(oxygens.chain_id, oxygens.res_id, strict=True)),
+          [('B', 1), ('D', 1)],
+      )
 
 
 if __name__ == '__main__':
