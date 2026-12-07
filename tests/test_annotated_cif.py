@@ -469,6 +469,49 @@ def test_canonical_inter_chain_bond_reaches_prepared_and_native_inputs(
     assert loaded.bonds.as_set() == original.bonds.as_set()
 
 
+@pytest.mark.parametrize(
+    "polymer,code,expected",
+    [
+        ("protein", "GLY", "GLY"),
+        ("protein", "ARG", "ARG"),
+        ("dna", "DC", "DC"),
+        ("dna", "C", "C"),
+        ("rna", "C", "C"),
+        ("rna", "DC", "DC"),
+        ("protein", "SEP", "UNK"),
+        ("protein", "MSE", "UNK"),
+        ("dna", "8OG", "UNK"),
+        ("rna", "8OG", "UNK"),
+        ("rna", "OMG", "UNK"),
+    ],
+)
+def test_openbind_explicit_canonical_restypes(polymer, code, expected):
+    classes = {
+        "protein": folding_input.ProteinChain,
+        "dna": folding_input.DnaChain,
+        "rna": folding_input.RnaChain,
+    }
+    chain = classes[polymer](
+        id="A", sequence="AGA" if polymer == "protein" else "ACA",
+        **{"ptms" if polymer == "protein" else "modifications": [(code, 2)]},
+    )
+    fold_input = folding_input.Input(
+        name="canonical_override", chains=[chain], rng_seeds=[1],
+        residue_numbering={"A": [3, 6, 9]},
+    ).fill_missing_fields()
+    batch = featurise_input(
+        fold_input, chemical_components.Ccd(), buckets=(64,),
+        ref_max_modified_date=datetime.date(2021, 9, 30),
+        fix_standalone_glycans=True, of3_weights=True, openbind0=True,
+    )[0]
+    selected = (batch["asym_id"] == 1) & (batch["residue_index"] == 6)
+    assert selected.any()
+    np.testing.assert_array_equal(
+        batch["aatype"][selected],
+        residue_names.POLYMER_TYPES_ORDER_WITH_UNKNOWN_AND_GAP[expected],
+    )
+
+
 @pytest.mark.parametrize('openbind0', [False, True])
 def test_modified_peptide_uses_link_anchor_leaving_atoms(openbind0):
     from alphafold3.model import features
