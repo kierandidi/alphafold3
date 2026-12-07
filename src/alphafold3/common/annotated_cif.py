@@ -670,6 +670,7 @@ def annotated_cif_to_input(
                 extra_categories=explicit_bond_categories(atoms),
             ),
         )
+    user_ccd = _build_user_ccd_string(atoms, parents)
     atoms = atoms[np.isfinite(atoms.coord).all(axis=1)]
     atoms.set_annotation("occupancy", np.ones(len(atoms)))
     atoms.set_annotation("b_factor", np.zeros(len(atoms)))
@@ -687,7 +688,7 @@ def annotated_cif_to_input(
         paired_msa=None,
         unpaired_msa=msas,
         template=templates,
-        user_ccd=_build_user_ccd_string(atoms, parents),
+        user_ccd=user_ccd,
         rng_seeds=rng_seeds,
     )
     # Atomization changes token chemistry, not the query's amino-acid sequence.
