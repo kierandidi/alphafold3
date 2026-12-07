@@ -293,11 +293,6 @@ class FeaturisationTest(test_utils.StructureTestCase):
           bonded_atom_pairs=[(('A', 1, 'ND2'), ('B', 1, 'C1'))],
       ),
       dict(
-          testcase_name='standalone_branched_oligosaccharide',
-          ligand=folding_input.Ligand(id='B', ccd_ids=['NAG', 'FUC']),
-          bonded_atom_pairs=[(('B', 1, 'O6'), ('B', 2, 'C1'))],
-      ),
-      dict(
           testcase_name='linked_branched_oligosaccharide',
           ligand=folding_input.Ligand(id='B', ccd_ids=['NAG', 'FUC']),
           bonded_atom_pairs=[
@@ -343,6 +338,32 @@ class FeaturisationTest(test_utils.StructureTestCase):
         self.assertEqual(fixed.item(), unfixed.item(), msg=k)
       else:
         np.testing.assert_equal(fixed, unfixed, strict=True, err_msg=k)
+
+  @parameterized.parameters('O4', 'O6')
+  def test_branched_glycan_preserves_unlinked_anomeric_oxygen(self, acceptor):
+    """An acceptor linkage leaves the reducing sugar's C1 hydroxyl intact."""
+    fold_input = folding_input.Input(
+        name='reducing_glycan',
+        chains=[folding_input.Ligand(id='B', ccd_ids=['NAG', 'NAG'])],
+        bonded_atom_pairs=[(('B', 1, acceptor), ('B', 2, 'C1'))],
+        rng_seeds=[1],
+    )
+    batch = featurisation.featurise_input(
+        fold_input,
+        ccd=chemical_components.Ccd(),
+        buckets=None,
+        fix_standalone_glycans=True,
+    )[0]
+    layout = batch['flat_output_layout'].item()
+    atoms = set(zip(layout.res_id, layout.atom_name, strict=True))
+    self.assertIn((1, 'O1'), atoms)
+    self.assertNotIn((2, 'O1'), atoms)
+    self.assertIn((1, acceptor), atoms)
+    bonds = batch['ligand_ligand_bonds'].item()
+    self.assertCountEqual(
+        list(zip(bonds.res_id[0], bonds.atom_name[0], strict=True)),
+        [(1, acceptor), (2, 'C1')],
+    )
 
   def test_featurisation_with_fix_standalone_glycans_changed(self):
     fold_input = folding_input.Input(
