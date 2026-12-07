@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import dataclasses
 import gzip
-import io
 import os
 import re
 from collections.abc import Sequence
@@ -20,17 +19,16 @@ import biotite.structure as struc
 import numpy as np
 from atomworks.constants import STANDARD_AA
 from atomworks.enums import ChainType
+from atomworks.io import CIFWriteConfig, atom_array_to_file, parse
 from atomworks.io.config import ParseConfig
-from atomworks.io.parser import parse
 from atomworks.io.utils.annotator import ensure_annotations
 from atomworks.io.utils.bonds import hash_atom_array
-from atomworks.io.utils.io_utils import CIFWriteConfig, _to_cif_or_bcif, to_cif_file
 from biotite.structure import AtomArray
 from biotite.structure.io.pdbx import CIFCategory, CIFFile
 from biotite.structure.residues import apply_residue_wise, residue_iter
 
 from alphafold3.common import folding_input
-from alphafold3.constants import chemical_components
+from alphafold3.constants import chemical_components, residue_names
 
 _ATOMIZED_CODE_FORMAT = "L:{index}"
 _CHEM_COMP_BOND_EMPTY_LOOP = (
@@ -234,7 +232,7 @@ def _build_af3_template_dict(
                 }
             },
         )
-        cif = CIFFile.read(io.StringIO(to_cif_file(template_atoms, config=config)))
+        cif = CIFFile.deserialize(atom_array_to_file(template_atoms, config=config))
         sites = cif.block["atom_site"]
         selected_rows = chain_template_mask[sites["atom_array_index"].as_array(int)]
         cif.block["atom_site"] = CIFCategory(
@@ -287,13 +285,11 @@ def _build_user_ccd_string(atom_array: AtomArray) -> str | None:
         },
     )
     user_ccd_cif_blocks = {
-        name: _to_cif_or_bcif(arr, config=config)["user_ccd_entry"]
+        name: CIFFile.deserialize(atom_array_to_file(arr, config=config)).block
         for name, arr in user_ccd_arrays.items()
     }
 
-    buffer = io.StringIO()
-    CIFFile(blocks=user_ccd_cif_blocks).write(buffer)
-    return _inject_empty_chem_comp_bond(buffer.getvalue())
+    return _inject_empty_chem_comp_bond(CIFFile(user_ccd_cif_blocks).serialize())
 
 
 def _resolve_path_or_string(value: str) -> str:
@@ -350,10 +346,8 @@ def build_fold_input_from_cif(
                 "template_indices": value.get("template_indices"),
             }
 
-    updated_chains = []
     for chain in fold_input.chains:
         if not isinstance(chain, folding_input.ProteinChain):
-            updated_chains.append(chain)
             continue
         templates: Sequence[folding_input.Template] = ()
         if chain.id in template_by_chain:
@@ -381,8 +375,6 @@ def build_fold_input_from_cif(
         chain._templates = templates
         chain._paired_msa = paired_msa_by_chain.get(chain.id, "")
         chain._unpaired_msa = unpaired_msa_by_chain.get(chain.id, "")
-        updated_chains.append(chain)
-    fold_input = dataclasses.replace(fold_input, chains=updated_chains)
 
     # The loop above fills MSAs in for protein chains only, so an RNA chain would reach
     # featurisation with unpaired_msa=None, which AF3 rejects; "" is its "custom MSA, no sequences".
@@ -470,13 +462,19 @@ def annotated_cif_to_input(
         template_atoms.get_annotation("condition_coordinate_1_atom")
     ).all(axis=1)
     templates = _build_af3_template_dict(template_atoms, selected)
+    original_names = atoms.res_name
     atoms = _rename_residues_for_af3(atoms)
     if openbind0:
         atoms = _atomize_ligand_bonded_residues(atoms)
+    parents = {
+        code: original
+        for code, original in zip(atoms.res_name, original_names, strict=True)
+        if code != original and original in STANDARD_AA
+    }
     if prepared_path is not None:
         prepared_path = Path(prepared_path)
         prepared_path.parent.mkdir(parents=True, exist_ok=True)
-        to_cif_file(
+        atom_array_to_file(
             atoms,
             prepared_path,
             config=CIFWriteConfig(id="prepared_input", include_entity_categories=True),
@@ -486,8 +484,8 @@ def annotated_cif_to_input(
     atoms.set_annotation("b_factor", np.zeros(len(atoms)))
     if "entity_id" in atoms.get_annotation_categories():
         atoms.del_annotation("entity_id")
-    return build_fold_input_from_cif(
-        cif_string=to_cif_file(
+    fold_input = build_fold_input_from_cif(
+        cif_string=atom_array_to_file(
             atoms.copy(), config=CIFWriteConfig(id=name or path.stem)
         ),
         cif_name=name or path.stem,
@@ -497,3 +495,13 @@ def annotated_cif_to_input(
         user_ccd=_build_user_ccd_string(atoms),
         rng_seeds=rng_seeds,
     )
+    # Atomization changes token chemistry, not the query's amino-acid sequence.
+    for chain in fold_input.protein_chains:
+        sequence = list(chain._sequence)
+        for code, position in chain.ptms:
+            if code in parents:
+                sequence[position - 1] = residue_names.PROTEIN_COMMON_THREE_TO_ONE[
+                    parents[code]
+                ]
+        chain._sequence = "".join(sequence)
+    return dataclasses.replace(fold_input, residue_type_aliases=tuple(parents.items()))
