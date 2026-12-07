@@ -549,7 +549,7 @@ def build_fold_input_from_cif(
         _resolve_path_or_string(user_ccd) if user_ccd is not None else None
     )
     ccd = chemical_components.Ccd(user_ccd=user_ccd_string)
-    fold_input = folding_input.Input.from_mmcif(cif_string, ccd=ccd)
+    fold_input = folding_input.Input.from_mmcif(cif_string, ccd=ccd, strict_polymer_types=True)
     replacements: dict[str, Any] = {"name": cif_name, "user_ccd": user_ccd_string}
     if rng_seeds is not None:
         replacements["rng_seeds"] = tuple(int(seed) for seed in rng_seeds)
