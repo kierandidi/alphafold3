@@ -942,6 +942,32 @@ def test_unrepresentable_chain_rejects_instead_of_returning_partial_input(tmp_pa
         pieces.append(atoms)
     path = tmp_path / "unsupported_chain.cif"
     atom_array_to_file(concatenate(pieces), path, config=CIFWriteConfig(include_entity_categories=True))
-    with pytest.raises(ValueError, match="unsupported types.*B"):
+    with pytest.raises(ValueError, match="Unsupported polymer type.*hybrid.*chain B"):
         annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
 
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("code,letter", [("DAL", "A"), ("DLE", "L")])
+def test_declared_d_peptide_retains_component_and_native_atoms(tmp_path, openbind0, code, letter):
+    from atomworks.enums import ChainType
+    from alphafold3.model import features
+
+    atoms = atom_array_from_ccd_code(code)
+    atoms = atoms[atoms.element != "H"]
+    atoms.chain_id[:] = "A"
+    atoms.res_id[:] = 1
+    atoms.set_annotation("chain_type", np.full(len(atoms), int(ChainType.POLYPEPTIDE_D)))
+    path = tmp_path / "d_peptide.cif"
+    atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True))
+    inp = annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
+    (chain,) = inp.protein_chains
+    assert chain._sequence == letter
+    assert list(chain.to_ccd_sequence()) == [code]
+    batch = featurise_input(inp, chemical_components.Ccd(user_ccd=inp.user_ccd), buckets=(64,),
+        ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+        of3_weights=openbind0, openbind0=openbind0)[0]
+    layout = features._unwrap(batch["token_atoms_layout"])
+    mask = batch["pred_dense_atom_mask"]
+    assert set(layout.atom_name[mask]) == set(atoms.atom_name)
+    assert batch["is_protein"][batch["seq_mask"].astype(bool)].all()
