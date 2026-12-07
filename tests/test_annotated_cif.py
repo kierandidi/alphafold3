@@ -896,6 +896,9 @@ def test_unobserved_chain_retains_full_native_features(tmp_path, openbind0, code
             atoms.chain_id[:] = chain
             atoms.res_id[:] = index * 3 + 7
             atoms.ins_code[:] = "A" if index == 0 else "B"
+            if code == "MG":
+                # Monatomic CCD entries have no ideal geometry; define the fixture's position.
+                atoms.coord[:] = 0
             atoms.coord += [index * 5, 20 if chain == "B" else 0, 0]
             pieces.append(atoms)
     atoms = concatenate(pieces)
