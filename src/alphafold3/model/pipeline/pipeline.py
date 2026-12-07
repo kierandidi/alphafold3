@@ -272,6 +272,7 @@ class WholePdbPipeline:
       random_seed: int | None = None,
       ccd_leaving: Mapping[tuple[str, int], set[str]] | None = None,
       query_sequence_by_chain_id: Mapping[str, str] | None = None,
+      entity_aliases: Mapping[str, str] | None = None,
   ) -> feat_batch.Batch:
     """Computes features for a structure and associated MSAs/templates."""
     if random_seed is None:
@@ -430,6 +431,7 @@ class WholePdbPipeline:
     batch_token_features = features.TokenFeatures.compute_features(
         all_tokens=all_tokens,
         padding_shapes=padding_shapes,
+        entity_aliases=entity_aliases,
     )
 
     # Create reference structure features
@@ -604,6 +606,9 @@ class WholePdbPipeline:
             {chain.id: chain._sequence for chain in fold_input.protein_chains}
             if self._config.openbind0 else None
         ),
+        entity_aliases=features.equivalent_residue_aliases(
+            fold_input.residue_type_aliases, ccd
+        ) if self._config.openbind0 else None,
     )
     np_example = batch.as_data_dict()
 

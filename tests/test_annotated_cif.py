@@ -771,3 +771,61 @@ def test_alias_reference_rejects_unresolved_double_bond_stereo(code, missing):
                                   bond.GetEndAtom().GetProp("atom_name")))): str(bond.GetStereo())
                     for bond in mol.GetBonds()}
         assert bond_stereo(actual) == bond_stereo(expected)
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+def test_identical_glycoprotein_copies_share_native_entity(tmp_path, openbind0):
+    pieces = []
+    for code, chain in [("ASN", "A"), ("NAG", "B"), ("ASN", "C"), ("NAG", "D")]:
+        atoms = atom_array_from_ccd_code(code)
+        atoms = atoms[(atoms.element != "H") & (atoms.atom_name != ("OXT" if code == "ASN" else "O1"))]
+        atoms.chain_id[:] = chain
+        atoms.res_id[:] = 1
+        atoms.coord += [20 if chain in ("C", "D") else 0, 0, 0]
+        pieces.append(atoms)
+    atoms = concatenate(pieces)
+    for protein, glycan in [("A", "B"), ("C", "D")]:
+        left = np.flatnonzero((atoms.chain_id == protein) & (atoms.atom_name == "ND2"))[0]
+        right = np.flatnonzero((atoms.chain_id == glycan) & (atoms.atom_name == "C1"))[0]
+        atoms.bonds.add_bond(left, right, BondType.SINGLE)
+    path = tmp_path / "homomer.cif"
+    atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True))
+    inp = annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
+    for protein, glycan in [("A", "B"), ("C", "D")]:
+        assert ((protein, 1, "ND2"), (glycan, 1, "C1")) in inp.bonded_atom_pairs
+    batch = featurise_input(inp, chemical_components.Ccd(user_ccd=inp.user_ccd), buckets=(128,),
+        ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+        of3_weights=openbind0, openbind0=openbind0)[0]
+    for asym, symmetry in [(1, 1), (3, 2)]:
+        selected = batch["asym_id"] == asym
+        assert selected.any()
+        np.testing.assert_array_equal(batch["entity_id"][selected], 1)
+        np.testing.assert_array_equal(batch["sym_id"][selected], symmetry)
+
+
+@pytest.mark.parametrize("change", ["none", "translation", "mirror", "charge", "atom_name"])
+def test_entity_alias_equivalence_retains_chemical_distinctions(change):
+    from alphafold3.cpp import cif_dict
+    from alphafold3.model import features
+
+    original = chemical_components.Ccd()["ALA"]
+    components = []
+    for code in ("L:1", "L:2"):
+        data = {key: list(value) for key, value in original.items()}
+        data["data_"] = [code]
+        for key in ("_chem_comp.id", "_chem_comp_atom.comp_id", "_chem_comp_bond.comp_id"):
+            data[key] = [code] * len(data[key])
+        if code == "L:2":
+            if change in ("translation", "mirror"):
+                key = "_chem_comp_atom.pdbx_model_Cartn_x_ideal"
+                data[key] = [str(float(x) + 20 if change == "translation" else -float(x)) for x in data[key]]
+            elif change == "charge":
+                index = data["_chem_comp_atom.atom_id"].index("N")
+                data["_chem_comp_atom.charge"][index] = "1"
+            elif change == "atom_name":
+                for key in ("_chem_comp_atom.atom_id", "_chem_comp_bond.atom_id_1", "_chem_comp_bond.atom_id_2"):
+                    data[key] = ["CX" if name == "CB" else name for name in data[key]]
+        components.append(cif_dict.CifDict(data).to_string())
+    ccd = chemical_components.Ccd(user_ccd="\n".join(components))
+    aliases = features.equivalent_residue_aliases((("L:1", "ALA"), ("L:2", "ALA")), ccd)
+    assert (aliases["L:1"] == aliases["L:2"]) == (change in ("none", "translation"))
