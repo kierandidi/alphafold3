@@ -1088,7 +1088,9 @@ def test_reference_coordination_preserves_amine_valence_for_any_atom_order(metal
     names = reference["chem_comp_atom"]["atom_id"].as_array(str)
     elements = reference["chem_comp_atom"]["type_symbol"].as_array(str)
     np.testing.assert_array_equal(names[elements != "H"], atoms.atom_name)
-    np.testing.assert_array_equal(reference["chem_comp_atom"]["charge"].as_array(int), 0)
+    charges = reference["chem_comp_atom"]["charge"].as_array(int)
+    np.testing.assert_array_equal(charges[elements != "H"], atoms.charge)
+    np.testing.assert_array_equal(charges[elements == "H"], 0)
     assert np.count_nonzero(elements == "H") == 6
     bonds = reference["chem_comp_bond"]
     edges = list(zip(bonds["atom_id_1"].as_array(str), bonds["atom_id_2"].as_array(str), strict=True))
