@@ -36,24 +36,19 @@ fork never applied them; the OpenBind-0 family does, and they are all gated on
 
 import contextlib
 import dataclasses
-import functools
 import hashlib
+import string
 
-from alphafold3.constants import residue_names
-from alphafold3.model.pipeline import of3_templates
+from alphafold3.common import folding_input
+from alphafold3.constants import mmcif_names, residue_names
+from alphafold3.data import parsers
+from alphafold3.model import features as af3_features
+from alphafold3.model.pipeline import of3_templates, structure_cleaning
+from alphafold3.structure import chemical_components as struc_chem_comps
 import numpy as np
 
 # Backbone atom pair that links residue i to residue i+1, per polymer class.
 _LINK_ATOMS = (('C', 'N'), ("O3'", 'P'))
-
-
-@functools.lru_cache(maxsize=1)
-def _standard_residues():
-  from alphafold3.model import features as af3_features
-  return frozenset(af3_features._STANDARD_RESIDUES)
-
-def _standard_residue_names():
-  return _standard_residues()
 
 
 def _centre_conformers(batch):
@@ -240,11 +235,7 @@ def _remove_dropped_atoms_from_layouts(batch, drop):
   compacts the flat axis by itself; the AtomCrossAtt gathers are then rebuilt
   from the compacted layout and the output layout is filtered to match.
   '''
-  import dataclasses
-
-  from alphafold3.model import features as _features
-
-  lay = _features._unwrap(batch.get('token_atoms_layout'))
+  lay = af3_features._unwrap(batch.get('token_atoms_layout'))
   if lay is None:
     return
 
@@ -262,7 +253,7 @@ def _remove_dropped_atoms_from_layouts(batch, drop):
   q_idxs = np.asarray(batch['token_atoms_to_queries:gather_idxs'])
   num_subsets, q_size = q_idxs.shape
   k_size = np.asarray(batch['queries_to_keys:gather_idxs']).shape[1]
-  shapes = _features.PaddingShapes(
+  shapes = af3_features.PaddingShapes(
       num_tokens=lay.shape[0], msa_size=0, num_chains=0, num_templates=0,
       num_atoms=num_subsets * q_size)
   # `flat_atom_order` ranks the rows of the OLD flat axis, so removing rows
@@ -275,7 +266,7 @@ def _remove_dropped_atoms_from_layouts(batch, drop):
         'dropping atoms from a model that also permutes the flat atom axis '
         '(flat_atom_order) would need the permutation re-ranked over the '
         'remaining atoms; no model currently does both')
-  aca = _features.AtomCrossAtt.compute_features(
+  aca = af3_features.AtomCrossAtt.compute_features(
       all_token_atoms_layout=lay,
       queries_subset_size=q_size,
       keys_subset_size=k_size,
@@ -285,8 +276,8 @@ def _remove_dropped_atoms_from_layouts(batch, drop):
   # The OUTPUT side: drop the same atoms from the flat output layout and from
   # the empty structure the coordinates are written into, so nothing is left
   # asking for an atom the model no longer predicts.
-  fol = _features._unwrap(batch.get('flat_output_layout'))
-  struc = _features._unwrap(batch.get('empty_output_struc'))
+  fol = af3_features._unwrap(batch.get('flat_output_layout'))
+  struc = af3_features._unwrap(batch.get('empty_output_struc'))
   if fol is None or not gone:
     return
   keep = np.ones(fol.shape[0], bool)
@@ -340,63 +331,24 @@ def _mask_padded_atoms(batch, prefix=''):
   return batch
 
 
-def _dedupe_self_msa(batch, query_once=False):
-  """ESMFold2's self-MSA is the query ONCE, not the query twice.
-
-  AF3 concatenates a paired and an unpaired MSA, and each one begins with the
-  query -- so a chain with no alignments at all arrives with `num_alignments 2`
-  and two IDENTICAL unmasked rows. Native ESMFold2's own featuriser emits a
-  depth-1 MSA for that input: its dump carries `feat.msa` at (1, 1, 68), and
-  `esmfold2_reference.self_msa` is the query alone.
-
-  Two identical rows are NOT free, even though an outer-product MEAN over
-  duplicates is unchanged. Measured on 6MRR at one pass: the trunk's MSA
-  injection reads std 619.2 against native's 593.9 (corr 0.998823), and feeding
-  the reference the same duplicated row reproduces our number to 3.7e-07 --
-  which is what identified the depth, rather than the encoder, as the
-  difference. The pair-weighted averaging and the row transition are what make
-  it depth-sensitive.
-
-  IT FIRES ONLY ON A SELF-MSA -- one where EVERY live row is the query. With a
-  real alignment the duplicate is NOT ours to drop: protenix builds a paired and
-  an unpaired MSA exactly as AF3 does, so its own batch for a 4-row a3m carries
-  FIVE rows (paired query, unpaired query, three homologs). The depth-1
-  behaviour these vendors show is the NO-ALIGNMENT case, where their pipelines
-  skip the MSA path and synthesise a single dummy row.
-
-  Getting that wrong is expensive and quiet: dropping the duplicate alongside a
-  real MSA cost 2.3 A on ubiquitin (ours 4.024 against native's 1.704, both
-  stable across processes), and the earlier version of this docstring asserted
-  the opposite -- "a real alignment whose first row happens to be the query is
-  left alone" -- while the code dropped it anyway.
-  """
+def _dedupe_self_msa(batch: af3_features.BatchDict) -> None:
+  """Remove the duplicate dummy query in DNA/ligand-only self-MSAs."""
   if 'msa' not in batch:
-    return batch                      # a partial batch, as the unit tests build
-  msa = np.asarray(batch['msa'])
-  mask = np.asarray(batch['msa_mask'])
+    return
+  msa, mask = np.asarray(batch['msa']), np.asarray(batch['msa_mask'])
   live = np.flatnonzero(mask.any(-1))
-  if live.size < 2:
-    return batch
-  a, b = live[0], live[1]
-  if not np.array_equal(msa[a], msa[b]):
-    return batch
-  # query_once: ESMFold2 builds its MSA from the a3m alone, so beside a real alignment too the query appears once
-  if not query_once and not all(np.array_equal(msa[a], msa[i]) for i in live[1:]):
-    return batch                      # a real alignment: not a self-MSA
-  m = mask.copy()
-  m[b] = False
-  batch['msa_mask'] = m
+  if len(live) < 2 or not np.all(msa[live] == msa[live[0]]):
+    return
+  mask = mask.copy()
+  mask[live[1]] = False
+  batch['msa_mask'] = mask
   if 'num_alignments' in batch:
-    batch['num_alignments'] = np.asarray(
-        np.asarray(batch['num_alignments']) - 1, dtype=np.asarray(
-            batch['num_alignments']).dtype)
-  return batch
+    batch['num_alignments'] = np.asarray(batch['num_alignments'] - 1, dtype=batch['num_alignments'].dtype)
 
 
 def _dna_gap_msa(batch):
   """OpenFold3 adds query rows for protein and RNA only (colabfold_msa_server): a DNA chain reads gap in every MSA row
   and a zero profile and deletion mean; a ligand token's profile is zero too (ours: a gap one-hot)."""
-  from alphafold3.constants import residue_names
   dna = np.asarray(batch['is_dna']).astype(bool).reshape(-1)
   prof = np.array(batch['profile'])
   prof[dna | np.asarray(batch['is_ligand']).astype(bool).reshape(-1)] = 0.0
@@ -422,7 +374,6 @@ def _has_alignment(a3m):
 
 def _of3_paired_query_row(batch, fold_input):
   """A copy of the query row at row 1, gap on the chains with no paired MSA (see _of3_msa_rows)."""
-  from alphafold3.constants import residue_names
   gap = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP).index(residue_names.GAP)
   asym = np.asarray(batch['asym_id']).reshape(-1)
   paired = [i + 1 for i, c in enumerate(fold_input.chains) if _has_alignment(getattr(c, 'paired_msa', None))]
@@ -460,7 +411,6 @@ def _of3_msa_rows(batch, fold_input=None):
     return batch
   if fold_input is not None and any(_has_alignment(getattr(c, 'paired_msa', None)) for c in fold_input.chains):
     _of3_paired_query_row(batch, fold_input)
-  from alphafold3.constants import residue_names
   gap = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP).index(
       residue_names.GAP)
   msa = np.array(batch['msa'])
@@ -508,11 +458,10 @@ def _of3_msa_rows(batch, fold_input=None):
   return batch
 
 
-def _modified_restype_protein_unknown(batch, fold_input, nucleic_unknown=False):
-  """OpenFold3 types EVERY non-standard residue -- SEP, PSU, 5CM alike -- as the
-  protein unknown (featurization/structure.py:85, residues.py:320), where we keep
-  the parent or a nucleic unknown. Its MSA and profile already agree with ours,
-  so only the restype moves. Stock-OF3 comparison: ptm / rna_mod / dna_mod."""
+def _modified_restype_protein_unknown(
+    batch: af3_features.BatchDict, fold_input: folding_input.Input
+) -> af3_features.BatchDict:
+  """Use UNK for true modifications, retaining canonical types for model-only aliases."""
   asym = np.asarray(batch['asym_id']).reshape(-1)
   resi = np.asarray(batch['residue_index']).reshape(-1)
   aatype = np.array(batch['aatype'])
@@ -520,14 +469,10 @@ def _modified_restype_protein_unknown(batch, fold_input, nucleic_unknown=False):
   for index, chain in enumerate(fold_input.chains):
     mods = (getattr(chain, 'ptms', None)
             or getattr(chain, 'modifications', None) or ())
-    # helixfold3: a modified NUCLEOTIDE reads the nucleic unknown (30), which a DNA
-    # token then carries as HelixFold3's DN (model.hf3_dn_columns)
-    from alphafold3.common import folding_input as fi
-    nucleic = nucleic_unknown and not isinstance(chain, fi.ProteinChain)
     numbering = (fold_input.residue_numbering or {}).get(chain.id)
     for _code, residue in mods:
       rid = numbering[int(residue) - 1] if numbering is not None else int(residue)
-      restype = 30 if nucleic else 20
+      restype = 20
       if _code in aliases:
         restype = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index(aliases[_code])
       aatype[(asym == index + 1) & (resi == rid)] = restype
@@ -596,7 +541,7 @@ def _atomized_backbone_bonds(batch, fold_input=None):
   ref_mask = np.asarray(batch['ref_mask']).astype(bool)
   num_token, num_dense = ref_mask.shape[-2], ref_mask.shape[-1]
 
-  standard = _standard_residue_names()
+  standard = af3_features._STANDARD_RESIDUES
   # residues in token order: (chain, res_id) -> [res_name, {atom_name: token}]
   residues = {}
   for t in range(num_token):
@@ -634,190 +579,25 @@ def _atomized_backbone_bonds(batch, fold_input=None):
   return batch
 
 
-def _empty_template_gap(batch, gap_index=21, slots='first'):
-  """A vendor's "no template" slot is a GAP template, not a zero template.
-
-  Both pipelines pad the template axis to 4 slots and mask every atom, so the
-  distogram, the unit vector and both masks come out zero either way. The
-  RESTYPE one-hot does not: AF3's `empty_template_features` fills `aatype` with
-  0, protenix's featuriser fills its one empty template with the GAP class and
-  zero-pads the other three. Measured on native protenix1 at ubiquitin, its
-  template_aatype is exactly that -- slot 0 all 31 (gap), slots 1-3 all 0.
-
-  So the term is applied only when there is no real template anywhere, which is
-  the case these vendors build that way; a batch carrying a real template is
-  left alone.
-
-  `slots` is the vendor's own padding, and the two differ:
-
-    'first'  protenix -- ONE empty template with the gap restype, then three
-             zero-padded slots ([31, 0, 0, 0] measured off its dump).
-    'all'    opendde -- `make_dummy_feature` fills the WHOLE (4, N) block with
-             31, commented "# gap" (data/utils.py), so every slot is a gap
-             template.
-    'atoms'  openfold3/openbind0 -- `create_template_feature_precursor_of3` starts every (slot, token) as GAP and
-             writes only what a template covers, so an empty slot, and a chain without templates in a complex, read
-             GAP even when another chain or slot has a real template; AF3 pads those with 0.
-
-  `gap_index` is in OUR vocabulary: `template_modules._AF3_TO_OF3` maps 21 -> 31,
-  which is the class the converted `a_proj` column expects.
-  """
-  aatype = batch.get('template_aatype')
-  mask = batch.get('template_atom_mask')
-  if aatype is None or mask is None:
-    return
-  aatype, mask = np.asarray(aatype), np.asarray(mask)
-  if slots == 'atoms':
-    if aatype.shape[0]:
-      batch['template_aatype'] = np.where(mask.any(-1), aatype, gap_index).astype(aatype.dtype)
-    return
-  if not aatype.shape[0] or mask.any():
-    return                                  # no slots, or a real template
-  aatype = aatype.copy()
-  if slots == 'all':
-    aatype[:] = gap_index
-  else:
-    aatype[0] = gap_index
-  batch['template_aatype'] = aatype
+def _empty_template_gap(batch: af3_features.BatchDict) -> None:
+  """Use GAP for every template token without observed atoms."""
+  aatype, mask = batch.get('template_aatype'), batch.get('template_atom_mask')
+  if aatype is not None and mask is not None:
+    batch['template_aatype'] = np.where(np.asarray(mask).any(-1), aatype, 21).astype(aatype.dtype)
 
 
-def apply_unknown_restype_on_atomized(batch, nucleic=False, nucleic_unknown=None, channels=('aatype', 'profile', 'msa'),
-                                     msa_nucleic_only=False):
-  '''an atomised polymer token is UNKNOWN to RF3, not its parent residue type.
-
-  AlphaFold 3 atomises a modified residue but keeps the PARENT restype on every one
-  of its tokens: D-aspartate reads back as ASP in `aatype`, in `profile` and in every
-  `msa` row. atomworks does not -- it gives an atomised token the unknown restype, and
-  a native RF3 batch for 5KX0 has 20 (UNK) in all three channels on all 93 atomised
-  tokens, against our 3/14/6 (ASP/PRO/GLU).
-
-  This is the D-amino-acid bug. 5KX0 is a de novo cyclic peptide with 11 D-residues,
-  and the parent restype is the one feature that ASSERTS the wrong enantiomer: it
-  names the L residue whose backbone the model has seen a million times, and it does
-  so in the three channels that dominate s_inputs. The reference conformer and the
-  chiral centres both say D -- correctly, and byte-for-byte as native builds them --
-  but they are outvoted. Native builds 11/11 D-residues as D; with the parent restype
-  we built 2/11.
-
-  Protein tokens only. The evidence here is a protein batch, and AF3's 31-class vocab
-  carries ONE nucleotide-unknown where atomworks carries two (UNKNOWN_RNA and
-  UNKNOWN_DNA), so which of them a modified base should map to is not something this
-  input can settle -- and mapping a modified base to its PARENT is what made three
-  ports fold tRNA. Leaving nucleics alone keeps that.
-
-  nucleic takes the atomised tokens of RNA and DNA chains too: ESMFold2's tokeniser gives every token of a modified
-  nucleotide the PROTEIN unknown (esm prepare_input.tokenize_nucleotide, PROTEIN_UNK_RES_TYPE), and with the parent
-  base our methylated DNA folded 18 A from native. RF3 does the same: native atomworks puts restype and profile 20 on
-  all 160 atomised 5CM tokens of methylated_dna, and the parent base read pLDDT 84.2 against native's 78.5.
-
-  nucleic_unknown gives a modified nucleotide's atomised tokens that class instead: chai-1's DX/RX, both our N (30), on
-  which the forward tells DNA from RNA.
-
-  channels: of3 sets UNK on restype alone and keeps the sequence letter in its msa and profile.
-  msa_nucleic_only: esm reads a protein MSA from the a3m, whose query keeps the parent letter; only a nucleotide's row 0
-  is its (UNK) restype (prepare_input.compute_msa_features).
-
-  RF3 and ESMFold2 only: every other ported family trains on AlphaFold 3's parent-restype
-  convention. Boltz-2 wants the unknown restype too, but on a residue it keeps as ONE
-  token, and it needs the `is_modified` flag alongside -- see _mark_modified_residues.
-  '''
-  from alphafold3.constants import residue_names
-
-  layout = batch.get('token_atoms_layout')
+def _atomized_restype_unknown(batch: af3_features.BatchDict) -> None:
+  """Type nonstandard polymer tokens as UNK without changing their MSA features."""
+  layout = af3_features._unwrap(batch.get('token_atoms_layout'))
   if layout is None:
-    return batch
-  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
-
-  standard = _standard_residues()
-  mask = np.asarray(batch['ref_mask']).astype(bool)
-  polymer = np.asarray(batch['is_protein']).astype(bool).reshape(-1)
-  is_nucleic = np.asarray(batch['is_rna']).astype(bool).reshape(-1) | np.asarray(batch['is_dna']).astype(bool).reshape(-1)
-  if nucleic or nucleic_unknown is not None:
-    polymer = polymer | np.asarray(batch['is_rna']).astype(bool).reshape(-1) | np.asarray(
-        batch['is_dna']).astype(bool).reshape(-1)
-  unknown = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP).index(
-      residue_names.UNK)
-
-  num_token, num_dense = mask.shape[-2], mask.shape[-1]
-  atomized = np.zeros((num_token,), bool)
-  for t in range(num_token):
-    if not polymer[t]:
-      continue
-    for s in range(num_dense):
-      if mask[t, s]:
-        atomized[t] = str(layout.res_name[t, s]) not in standard
-        break
-  if not atomized.any():
-    return batch
-
-  cls = np.full((num_token,), unknown)
-  if nucleic_unknown is not None:
-    cls[is_nucleic] = nucleic_unknown
+    return
+  mask = np.asarray(batch['ref_mask'], dtype=bool)
+  polymer = np.logical_or.reduce([batch[key] for key in ('is_protein', 'is_rna', 'is_dna')]).reshape(-1)
+  names = layout.res_name[np.arange(len(mask)), mask.argmax(axis=1)]
+  atomized = polymer & mask.any(axis=1) & ~np.isin(names, list(af3_features._STANDARD_RESIDUES))
   aatype = np.array(batch['aatype'])
-  aatype[atomized] = cls[atomized]
+  aatype[atomized] = 20
   batch['aatype'] = aatype
-  if 'profile' not in channels:
-    return batch
-
-  if msa_nucleic_only:
-    atomized = atomized & is_nucleic
-  profile = np.array(batch['profile'], copy=True)
-  profile[atomized] = 0.0
-  profile[atomized, cls[atomized]] = 1.0
-  batch['profile'] = profile
-
-  msa = batch.get('msa')
-  if msa is not None:
-    msa = np.array(msa, copy=True)
-    msa[:, atomized] = cls[atomized]
-    batch['msa'] = msa
-  return batch
-
-
-def apply_query_letter_on_atomized(batch, fold_input):
-  """An atomised protein residue's MSA query row and profile take the INPUT sequence letter, as of3 builds its query row
-  from the sequence: PXZ written as G reads G there, where AF3's query row reads the CCD parent (none: UNK)."""
-  from alphafold3.common import folding_input
-  from alphafold3.constants import residue_names
-
-  layout = batch.get('token_atoms_layout')
-  if layout is None or fold_input is None or batch.get('msa') is None:
-    return batch
-  layout = layout.item() if getattr(layout, 'ndim', None) == 0 else layout
-  # the sequence as typed: ProteinChain.sequence already swaps a modified position for its CCD parent (X for PXZ)
-  seqs = {c.id: getattr(c, '_sequence', c.sequence) for c in fold_input.chains if isinstance(c, folding_input.ProteinChain)}
-  positions = {cid: {rid: i for i, rid in enumerate(ids)}
-               for cid, ids in (fold_input.residue_numbering or {}).items()}
-  vocab = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP)
-  standard = _standard_residues()
-  mask = np.asarray(batch['ref_mask']).astype(bool)
-  msa = np.array(batch['msa'], copy=True)
-  profile = np.array(batch['profile'], copy=True)
-  rows = np.asarray(batch['msa_mask']).astype(bool) if batch.get('msa_mask') is not None else np.ones(msa.shape, bool)
-  for t in np.flatnonzero(np.asarray(batch['is_protein']).astype(bool).reshape(-1)):
-    s = np.flatnonzero(mask[t])
-    if not s.size or str(layout.res_name[t, s[0]]) in standard:
-      continue
-    cid = str(layout.chain_id[t, s[0]])
-    seq = seqs.get(cid)
-    rid = int(layout.res_id[t, s[0]])
-    r = positions[cid][rid] if cid in positions else rid - 1
-    if seq is None or not 0 <= r < len(seq):
-      continue
-    three = residue_names.PROTEIN_COMMON_ONE_TO_THREE.get(seq[r], residue_names.UNK)
-    cls = vocab.index(three) if three in vocab else vocab.index(residue_names.UNK)
-    old = int(msa[0, t])
-    if old == cls:
-      continue
-    # the query and its copies (AF3 adds the query again to an empty MSA) carry the old class
-    hit = rows[:, t] & (msa[:, t] == old)
-    n = max(int(rows[:, t].sum()), 1)
-    profile[t, old] -= hit.sum() / n
-    profile[t, cls] += hit.sum() / n
-    msa[hit, t] = cls
-  batch['msa'], batch['profile'] = msa, np.clip(profile, 0.0, 1.0)
-  return batch
-
 
 
 def keep_fully_atomized_bonds(bond_layout):
@@ -832,7 +612,7 @@ def keep_fully_atomized_bonds(bond_layout):
   """
   if not bond_layout.atom_name.size:
     return bond_layout
-  standard = _standard_residues()
+  standard = af3_features._STANDARD_RESIDUES
   atomized = np.array(
       [[name not in standard for name in row] for row in bond_layout.res_name])
   return bond_layout[atomized.all(axis=1)]
@@ -846,7 +626,6 @@ MAIN_MSA_MAX_ROWS = 16384
 @contextlib.contextmanager
 def unk_as_ccd():
   """An unknown amino acid builds from the CCD's UNK (N CA C O CB CG) instead of GLY, for the duration."""
-  from alphafold3.structure import chemical_components as struc_chem_comps  # pylint: disable=g-import-not-at-top
   previous = struc_chem_comps.UNK_AS_GLY
   struc_chem_comps.UNK_AS_GLY = False
   try:
@@ -865,9 +644,6 @@ def leaving_atoms(struct, fold_input, ccd):
      Standard residues are left alone here: their terminal OXT / OP3 are masked out of the finished batch by
      `drop_atoms` (which is why a modified residue keeps the atoms a standard one loses at the chain end).
   """
-  from alphafold3.constants import mmcif_names  # pylint: disable=g-import-not-at-top
-  from alphafold3.model import features as af3_features  # pylint: disable=g-import-not-at-top
-  from alphafold3.model.pipeline import structure_cleaning  # pylint: disable=g-import-not-at-top
 
   res_name_of = dict(
       zip(zip(struct.chain_id.tolist(), struct.res_id.tolist()), struct.res_name.tolist()))
@@ -894,9 +670,6 @@ def leaving_atoms(struct, fold_input, ccd):
 def prepare_input(fold_input):
   """OpenFold3 reads each protein or RNA chain's main MSA as its first 16384 rows, deduplicated ignoring insertions,
   before its profile and deletion mean; AF3 keeps every row and profiles them all. The paired MSA stays as given."""
-  import string  # pylint: disable=g-import-not-at-top
-  from alphafold3.common import folding_input  # pylint: disable=g-import-not-at-top
-  from alphafold3.data import parsers  # pylint: disable=g-import-not-at-top
 
   strip = str.maketrans('', '', string.ascii_lowercase)
 
@@ -934,8 +707,7 @@ def apply(batch, fold_input):
   _translate_conformers(batch)
   _atomized_backbone_bonds(batch, fold_input)
   # restype UNK on an atomised polymer token, in `aatype` alone: the MSA and profile keep the sequence letter
-  apply_unknown_restype_on_atomized(batch, nucleic=True, channels=('aatype',))
-  apply_query_letter_on_atomized(batch, fold_input)
+  _atomized_restype_unknown(batch)
   _drop_atoms_by_name(batch, ('OXT', 'OP3', 'O3P'))
   # a padded atom-query slot is padding, not an atom
   _mask_padded_atoms(batch)
@@ -948,5 +720,5 @@ def apply(batch, fold_input):
   # a modified template residue reads UNK on its own N/CA/C/CB (before the gap fill reads the atom masks)
   of3_templates.unknown_restype_templates(batch, fold_input)
   # every (slot, token) without template atoms reads GAP, whether the slot is empty or not
-  _empty_template_gap(batch, slots='atoms')
+  _empty_template_gap(batch)
   return batch

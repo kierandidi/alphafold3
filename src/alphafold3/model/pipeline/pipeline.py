@@ -271,6 +271,7 @@ class WholePdbPipeline:
       templates_by_chain_id: Mapping[str, Sequence[folding_input.Template]],
       random_seed: int | None = None,
       ccd_leaving: Mapping[tuple[str, int], set[str]] | None = None,
+      query_sequence_by_chain_id: Mapping[str, str] | None = None,
   ) -> feat_batch.Batch:
     """Computes features for a structure and associated MSAs/templates."""
     if random_seed is None:
@@ -471,6 +472,7 @@ class WholePdbPipeline:
         logging_name=logging_name,
         max_paired_sequence_per_species=self._config.max_paired_sequence_per_species,
         resolve_msa_overlaps=self._config.resolve_msa_overlaps,
+        query_sequence_by_chain_id=query_sequence_by_chain_id,
     )
 
     # Create template features
@@ -597,6 +599,11 @@ class WholePdbPipeline:
         templates_by_chain_id=templates_by_chain_id,
         random_seed=random_seed,
         ccd_leaving=ccd_leaving,
+        # Model-only CCD aliases must not change the MSA query or its profile.
+        query_sequence_by_chain_id=(
+            {chain.id: chain._sequence for chain in fold_input.protein_chains}
+            if self._config.openbind0 else None
+        ),
     )
     np_example = batch.as_data_dict()
 

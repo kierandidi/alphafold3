@@ -35,7 +35,7 @@ jobs:
       run: sudo apt-get install -y hmmer
 
     - name: Install Python dependencies
-      run: uv sync --frozen --all-groups
+      run: uv sync --frozen --all-groups --extra annotated-cif
 
     - name: Build data
       run: uv run build_data
