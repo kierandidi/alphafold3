@@ -119,8 +119,8 @@ def test_prepared_snapshot_preserves_unresolved_atoms(annotated_input, tmp_path)
     assert len(atoms) == sites.row_count
     np.testing.assert_array_equal(atoms.res_id, sites["auth_seq_id"].as_array(int))
     assert np.isnan(atoms.coord[missing]).all()
-    assert result.protein_chains[0].sequence == "AA"
-    assert list(result.residue_numbering["A"]) == [3, 9]
+    assert result.protein_chains[0].sequence == "AGA"
+    assert list(result.residue_numbering["A"]) == [3, 6, 9]
 
 
 @pytest.mark.parametrize("openbind0", [False, True])
@@ -160,7 +160,7 @@ def test_saved_targets_survive_unresolved_live_atoms(
     assert np.isnan(atoms.coord[missing]).all()
 
 
-def test_target_on_excluded_unresolved_residue_is_rejected(annotated_input):
+def test_target_on_unresolved_residue_keeps_full_query(annotated_input):
     path, _ = annotated_input
     cif = CIFFile.read(path)
     sites = cif.block["atom_site"]
@@ -170,8 +170,10 @@ def test_target_on_excluded_unresolved_residue_is_rejected(annotated_input):
         coordinates[missing] = np.nan
         sites[f"Cartn_{axis}"] = coordinates
     cif.write(path)
-    with pytest.raises(ValueError, match="unresolved residues"):
-        annotated_cif_to_input(path)
+    result = annotated_cif_to_input(path)
+    (chain,) = result.protein_chains
+    assert chain.sequence == "AGA"
+    assert chain.templates[0].query_to_template_map == {0: 0, 2: 2}
 
 
 @pytest.mark.parametrize("selected_residues", [(3, 6), (6,), (3, 9)])
@@ -786,3 +788,37 @@ def test_entity_alias_equivalence_retains_chemical_distinctions(change):
     ccd = chemical_components.Ccd(user_ccd="\n".join(components))
     aliases = features.equivalent_residue_aliases((("L:1", "ALA"), ("L:2", "ALA")), ccd)
     assert (aliases["L:1"] == aliases["L:2"]) == (change in ("none", "translation"))
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("missing", [3, 6, 9])
+def test_unresolved_residue_preserves_sequence_msa_and_template_indices(annotated_input, openbind0, missing):
+    path, _ = annotated_input
+    cif = CIFFile.read(path)
+    sites = cif.block["atom_site"]
+    mask = sites["auth_seq_id"].as_array(int) == missing
+    for axis in "xyz":
+        values = sites[f"Cartn_{axis}"].as_array(float)
+        values[mask] = np.nan
+        sites[f"Cartn_{axis}"] = values
+    cif.write(path)
+    result = annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
+    (chain,) = result.protein_chains
+    assert chain.sequence == "AGA"
+    assert chain.unpaired_msa == ">query\nAGA\n"
+    assert list(result.residue_numbering["A"]) == [3, 6, 9]
+    assert chain.templates[0].query_to_template_map == {0: 0, 2: 2}
+    batch = featurise_input(result, chemical_components.Ccd(user_ccd=result.user_ccd), buckets=(32,),
+        ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+        of3_weights=openbind0, openbind0=openbind0)[0]
+    assert int(batch["pred_dense_atom_mask"].sum()) == (14 if openbind0 else 15)
+
+
+def test_fully_unresolved_chain_rejects_before_native_conversion(annotated_input):
+    path, _ = annotated_input
+    cif = CIFFile.read(path)
+    for axis in "xyz":
+        cif.block["atom_site"][f"Cartn_{axis}"] = np.full(cif.block["atom_site"].row_count, np.nan)
+    cif.write(path)
+    with pytest.raises(ValueError, match="fully unresolved"):
+        annotated_cif_to_input(path)

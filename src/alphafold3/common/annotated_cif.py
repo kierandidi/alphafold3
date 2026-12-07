@@ -644,18 +644,11 @@ def annotated_cif_to_input(
     # (e.g. a glycan-linked ASN) must not turn a standard template residue into UNK.
     resolved = np.isfinite(atoms.coord).all(axis=1)
     selected = np.isfinite(targets).all(axis=1)
-    bounds = struc.get_residue_starts(atoms, add_exclusive_stop=True)
-    retained = np.repeat(np.logical_or.reduceat(resolved, bounds[:-1]), np.diff(bounds))
-    if np.any(selected & ~retained):
-        raise ValueError(
-            "Coordinate targets refer to fully unresolved residues excluded from model input"
-        )
-    # Saved target coordinates do not require live coordinates for the same atom.
-    template_atoms = atoms[resolved | selected]
-    selected = np.isfinite(
-        template_atoms.get_annotation("condition_coordinate_1_atom")
-    ).all(axis=1)
-    templates = _build_af3_template_dict(template_atoms, selected)
+    for chain in np.unique(atoms.chain_id):
+        if not resolved[atoms.chain_id == chain].any():
+            raise ValueError(f"Chain {chain!r} is fully unresolved; this CIF adapter requires an observed atom per chain")
+    # Query indices include unresolved residues; only selected atoms enter templates.
+    templates = _build_af3_template_dict(atoms, selected)
     original_names = atoms.res_name
     atoms = _rename_residues_for_af3(atoms)
     if openbind0:
@@ -678,19 +671,23 @@ def annotated_cif_to_input(
             ),
         )
     user_ccd = _build_user_ccd_string(atoms, parents)
-    atoms = atoms[np.isfinite(atoms.coord).all(axis=1)]
     atoms.set_annotation("occupancy", np.ones(len(atoms)))
     atoms.set_annotation("b_factor", np.zeros(len(atoms)))
     if "entity_id" in atoms.get_annotation_categories():
         atoms.del_annotation("entity_id")
-    fold_input = build_fold_input_from_cif(
-        cif_string=atom_array_to_file(
-            atoms.copy(),
-            config=CIFWriteConfig(
-                id=name or path.stem, include_entity_categories=True,
-                extra_categories=explicit_bond_categories(atoms)
-            ),
+    cif = CIFFile.deserialize(atom_array_to_file(
+        atoms.copy(),
+        config=CIFWriteConfig(
+            id=name or path.stem, include_entity_categories=True,
+            extra_categories=explicit_bond_categories(atoms),
         ),
+    ))
+    # Retain full polymer sequence metadata while omitting unobserved atom sites.
+    sites = cif.block["atom_site"]
+    keep = resolved[sites["atom_array_index"].as_array(int)]
+    cif.block["atom_site"] = CIFCategory({key: column.as_array()[keep] for key, column in sites.items()})
+    fold_input = build_fold_input_from_cif(
+        cif_string=cif.serialize(),
         cif_name=name or path.stem,
         paired_msa=None,
         unpaired_msa=msas,
