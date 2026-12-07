@@ -1372,6 +1372,7 @@ class Input:
   def from_mmcif(
       cls, mmcif_str: str, ccd: chemical_components.Ccd, *,
       strict_polymer_types: bool = False,
+      fix_mse_residues: bool = True,
   ) -> Self:
     """Loads the input from an mmCIF string.
 
@@ -1381,6 +1382,7 @@ class Input:
     Args:
       mmcif_str: The mmCIF string.
       ccd: The chemical components dictionary.
+      fix_mse_residues: Whether to replace selenomethionine with methionine.
       strict_polymer_types: Preserve declared D-peptides,
         rejecting any other polymer type unsupported by the input classes.
 
@@ -1390,8 +1392,7 @@ class Input:
 
     struc = structure.from_mmcif(
         mmcif_str,
-        # Change MSE residues to MET residues.
-        fix_mse_residues=True,
+        fix_mse_residues=fix_mse_residues,
         # Fix arginine atom names. This is not needed since the input discards
         # any atom-level data, but kept for consistency with the paper.
         fix_arginines=True,
