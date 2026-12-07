@@ -462,3 +462,27 @@ def test_canonical_inter_chain_bond_reaches_prepared_and_native_inputs(
     original = parse(source, config=config)["asym_unit"][0]
     loaded = parse(prepared, config=config)["asym_unit"][0]
     assert loaded.bonds.as_set() == original.bonds.as_set()
+
+
+@pytest.mark.parametrize('openbind0', [False, True])
+def test_modified_peptide_uses_link_anchor_leaving_atoms(openbind0):
+    from alphafold3.model import features
+
+    ccd = chemical_components.Ccd()
+    fixed = folding_input.Input(
+        name='sidechain_peptide', rng_seeds=(1,),
+        chains=[folding_input.ProteinChain(
+            id='A', sequence='EDD', ptms=(('IAS', 2),),
+            unpaired_msa='', paired_msa='', templates=(),
+        )],
+        bonded_atom_pairs=((('A', 1, 'C'), ('A', 2, 'N')),
+                           (('A', 2, 'CG'), ('A', 3, 'N'))),
+    )
+    batch = featurise_input(
+        fixed, ccd, buckets=(32,),
+        ref_max_modified_date=datetime.date(2021, 9, 30),
+        fix_standalone_glycans=True, of3_weights=openbind0, openbind0=openbind0,
+    )[0]
+    layout = features._unwrap(batch['token_atoms_layout'])
+    selected = (layout.res_id == 2) & batch['pred_dense_atom_mask']
+    assert set(layout.atom_name[selected]) == {'N', 'CA', 'C', 'O', 'OXT', 'CB', 'CG', 'OD1'}
