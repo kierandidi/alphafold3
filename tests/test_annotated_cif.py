@@ -18,7 +18,7 @@ from biotite.structure.info import residue
 from biotite.structure.io.pdbx import CIFCategory, CIFFile
 
 from alphafold3.common.annotated_cif import (
-    annotated_cif_to_input, _build_user_ccd_string, _alias_reference_ccd,
+    annotated_cif_to_input, _build_user_ccd_string, _alias_reference_ccd, explicit_bond_categories,
 )
 from alphafold3.common import folding_input
 from alphafold3 import structure
@@ -822,3 +822,34 @@ def test_fully_unresolved_chain_rejects_before_native_conversion(annotated_input
     cif.write(path)
     with pytest.raises(ValueError, match="fully unresolved"):
         annotated_cif_to_input(path)
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("missing", [3, 9])
+def test_unresolved_disulfide_endpoint_keeps_declared_links(tmp_path, openbind0, missing):
+    pieces = []
+    for position in [3, 9]:
+        atoms = residue("CYS")
+        atoms = atoms[(atoms.element != "H") & (atoms.atom_name != "OXT")]
+        atoms.chain_id[:] = "A"
+        atoms.res_id[:] = position
+        if position == missing:
+            atoms.coord[:] = np.nan
+        pieces.append(atoms)
+    atoms = concatenate(pieces)
+    sulphurs = np.flatnonzero(atoms.atom_name == "SG")
+    atoms.bonds.add_bond(*sulphurs, BondType.SINGLE)
+    carbon = np.flatnonzero((atoms.res_id == 3) & (atoms.atom_name == "C"))[0]
+    nitrogen = np.flatnonzero((atoms.res_id == 9) & (atoms.atom_name == "N"))[0]
+    atoms.bonds.add_bond(carbon, nitrogen, BondType.SINGLE)
+    path = tmp_path / "disulfide.cif"
+    atom_array_to_file(atoms, path, config=CIFWriteConfig(
+        include_entity_categories=True, extra_categories=explicit_bond_categories(atoms)))
+    result = annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
+    assert result.protein_chains[0].sequence == "CC"
+    assert (("A", 3, "SG"), ("A", 9, "SG")) in result.bonded_atom_pairs
+    assert (("A", 3, "C"), ("A", 9, "N")) in result.bonded_atom_pairs
+    batch = featurise_input(result, chemical_components.Ccd(user_ccd=result.user_ccd), buckets=(32,),
+        ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+        of3_weights=openbind0, openbind0=openbind0)[0]
+    assert int(batch["pred_dense_atom_mask"].sum()) == (12 if openbind0 else 13)
