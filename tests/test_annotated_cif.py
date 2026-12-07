@@ -1067,20 +1067,22 @@ def test_declared_d_peptide_retains_component_and_native_atoms(tmp_path, openbin
 
 
 @pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("include_op3", [False, True])
 @pytest.mark.parametrize("code,kind", [("8OG", "DNA"), ("8OG", "RNA"), ("8OG", "NON_POLYMER"), ("DG", "DNA")])
-def test_modified_nucleotide_atom_admission(tmp_path, openbind0, code, kind):
+def test_modified_nucleotide_atom_admission(tmp_path, openbind0, include_op3, code, kind):
     from atomworks.enums import ChainType
     from alphafold3.model import features
 
     atoms = atom_array_from_ccd_code(code)
-    atoms = atoms[(atoms.element != "H") & (atoms.atom_name != "OP3")]
+    atoms = atoms[(atoms.element != "H") & (include_op3 | (atoms.atom_name != "OP3"))]
     atoms.chain_id[:] = "B"
     atoms.res_id[:] = 1
     atoms.set_annotation("chain_type", np.full(len(atoms), int(ChainType[kind])))
     source, prepared = tmp_path / "nucleotide.cif", tmp_path / "prepared.cif"
     atom_array_to_file(atoms, source, config=CIFWriteConfig(include_entity_categories=True))
-    if openbind0 and code == "8OG" and kind != "NON_POLYMER":
-        with pytest.raises(ValueError, match="OpenBind cannot retain.*OP2.*8OG.*chain B"):
+    if openbind0 and kind != "NON_POLYMER" and (code == "8OG" or include_op3):
+        missing = "OP2" if code == "8OG" else "OP3"
+        with pytest.raises(ValueError, match=f"OpenBind cannot retain.*{missing}.*{code}.*chain B"):
             annotated_cif_to_input(source, openbind0=True, prepared_path=prepared)
         assert not prepared.exists()
         return
