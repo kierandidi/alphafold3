@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip("atomworks")
+from atomworks.constants import STANDARD_AA
 from atomworks.io import CIFWriteConfig, atom_array_to_file, parse
 from atomworks.io.config import ParseConfig
 from atomworks.io.utils.ccd import atom_array_from_ccd_code, custom_ccd_residues
@@ -565,7 +566,8 @@ def test_linked_sugar_epimers_keep_distinct_reference_components(tmp_path, openb
 
 
 @pytest.mark.parametrize("openbind0", [False, True])
-def test_authored_reaction_product_reference_caps_declared_link(tmp_path, openbind0):
+@pytest.mark.parametrize("missing", [None, "CAI", "OAD", "CAC", "OAH"])
+def test_authored_reaction_product_reference_caps_declared_link(tmp_path, openbind0, missing):
     product = atom_array_from_ccd_code("4PA")
     carbon = np.flatnonzero(product.atom_name == "CAI")[0]
     oxygen = np.flatnonzero(product.atom_name == "OAD")[0]
@@ -582,8 +584,13 @@ def test_authored_reaction_product_reference_caps_declared_link(tmp_path, openbi
     left = np.flatnonzero((atoms.chain_id == "A") & (atoms.atom_name == "OG"))[0]
     right = np.flatnonzero((atoms.chain_id == "B") & (atoms.atom_name == "CAI"))[0]
     atoms.bonds.add_bond(left, right, BondType.SINGLE)
+    atoms.coord[(atoms.chain_id == "B") & (atoms.atom_name == missing)] = np.nan
     source = tmp_path / "reaction.cif"
     atom_array_to_file(atoms, source, config=CIFWriteConfig(include_entity_categories=True, ccd_entries={"4PA": product}))
+    if missing is not None:
+        with pytest.raises(ValueError, match="Unresolved local coordinates.*stereochemistry.*4PA:CAI"):
+            annotated_cif_to_input(source, openbind0=openbind0, rng_seeds=(1,))
+        return
     result = annotated_cif_to_input(source, openbind0=openbind0, rng_seeds=(1,))
     code = result.ligands[0].ccd_ids[0]
     reference = rdkit_utils.mol_from_ccd_cif(chemical_components.Ccd(user_ccd=result.user_ccd)[code])
@@ -652,7 +659,7 @@ def test_linked_anomer_keeps_reference_stereo_without_predicting_leaving_atoms(
 
 @pytest.mark.parametrize(
     "code,missing,rejected",
-    [("LYS", "CA", True), ("LYS", "all", True), ("NAG", "C6", True),
+    [("LYS", "CA", False), ("LYS", "all", False), ("NAG", "C6", True),
      ("LYS", "NZ", False), ("NAG", "C8", False)],
 )
 def test_alias_reference_rejects_unresolved_stereocenters(code, missing, rejected):
@@ -675,3 +682,21 @@ def test_alias_reference_rejects_unresolved_stereocenters(code, missing, rejecte
         })
         center = next(a for a in mol.GetAtoms() if a.GetProp("atom_name") == ("CA" if code == "LYS" else "C5"))
         assert center.GetProp("_CIPCode") == ("S" if code == "LYS" else "R")
+
+
+@pytest.mark.parametrize("code", sorted(STANDARD_AA))
+@pytest.mark.parametrize("missing", ["CA", "all"])
+def test_incomplete_standard_reference_preserves_native_chemistry(code, missing):
+    template = atom_array_from_ccd_code(code)
+    atoms = template[template.element != "H"].copy()
+    atoms.res_name[:] = "L:1"
+    expected = _alias_reference_ccd(atoms, template, {})
+    atoms.coord[atoms.atom_name == "CA" if missing == "CA" else np.ones(len(atoms), dtype=bool)] = np.nan
+    source_coords = atoms.coord.copy()
+    actual = _alias_reference_ccd(atoms, template, {})
+    np.testing.assert_array_equal(atoms.coord, source_coords)
+    for category in ("chem_comp_atom", "chem_comp_bond"):
+        for field in expected[category]:
+            np.testing.assert_array_equal(
+                actual[category][field].as_array(str), expected[category][field].as_array(str)
+            )
