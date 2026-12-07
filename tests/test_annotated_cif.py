@@ -746,9 +746,10 @@ def test_identical_glycoprotein_copies_share_native_entity(tmp_path, openbind0):
         right = np.flatnonzero((atoms.chain_id == glycan) & (atoms.atom_name == "C1"))[0]
         atoms.bonds.add_bond(left, right, BondType.SINGLE)
     path = tmp_path / "homomer.cif"
-    atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True,
-        extra_categories=explicit_bond_categories(atoms)))
+    atom_array_to_file(atoms, path, config=CIFWriteConfig(include_entity_categories=True))
     inp = annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
+    for protein, glycan in [("A", "B"), ("C", "D")]:
+        assert ((protein, 1, "ND2"), (glycan, 1, "C1")) in inp.bonded_atom_pairs
     batch = featurise_input(inp, chemical_components.Ccd(user_ccd=inp.user_ccd), buckets=(128,),
         ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
         of3_weights=openbind0, openbind0=openbind0)[0]
