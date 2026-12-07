@@ -1064,3 +1064,30 @@ def test_declared_d_peptide_retains_component_and_native_atoms(tmp_path, openbin
     expected = set(atoms.atom_name) - ({"OXT"} if openbind0 else set())
     assert set(layout.atom_name[mask]) == expected
     assert batch["is_protein"][batch["seq_mask"].astype(bool)].all()
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+@pytest.mark.parametrize("code,kind", [("8OG", "DNA"), ("8OG", "RNA"), ("8OG", "NON_POLYMER"), ("DG", "DNA")])
+def test_modified_nucleotide_atom_admission(tmp_path, openbind0, code, kind):
+    from atomworks.enums import ChainType
+    from alphafold3.model import features
+
+    atoms = atom_array_from_ccd_code(code)
+    atoms = atoms[(atoms.element != "H") & (atoms.atom_name != "OP3")]
+    atoms.chain_id[:] = "B"
+    atoms.res_id[:] = 1
+    atoms.set_annotation("chain_type", np.full(len(atoms), int(ChainType[kind])))
+    source, prepared = tmp_path / "nucleotide.cif", tmp_path / "prepared.cif"
+    atom_array_to_file(atoms, source, config=CIFWriteConfig(include_entity_categories=True))
+    if openbind0 and code == "8OG" and kind != "NON_POLYMER":
+        with pytest.raises(ValueError, match="OpenBind cannot retain.*OP2.*8OG.*chain B"):
+            annotated_cif_to_input(source, openbind0=True, prepared_path=prepared)
+        assert not prepared.exists()
+        return
+    inp = annotated_cif_to_input(source, openbind0=openbind0, rng_seeds=(1,), prepared_path=prepared)
+    batch = featurise_input(inp, chemical_components.Ccd(user_ccd=inp.user_ccd), buckets=(64,),
+        ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+        of3_weights=openbind0, openbind0=openbind0)[0]
+    layout = features._unwrap(batch["token_atoms_layout"])
+    assert set(layout.atom_name[batch["pred_dense_atom_mask"]]) == set(atoms.atom_name)
+    assert prepared.exists()
