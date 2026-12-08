@@ -375,9 +375,8 @@ def _has_alignment(a3m):
 def _of3_paired_query_row(batch, fold_input):
   """A copy of the query row at row 1, gap on the chains with no paired MSA (see _of3_msa_rows)."""
   gap = list(residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP).index(residue_names.GAP)
-  asym = np.asarray(batch['asym_id']).reshape(-1)
-  paired = [i + 1 for i, c in enumerate(fold_input.chains) if _has_alignment(getattr(c, 'paired_msa', None))]
-  unpaired_tok = ~np.isin(asym, paired)
+  paired = [c.id for c in fold_input.chains if _has_alignment(getattr(c, 'paired_msa', None))]
+  unpaired_tok = ~np.isin(af3_features.token_chain_ids(batch), paired)
   for k in ('msa', 'msa_mask', 'deletion_matrix'):
     if k not in batch:
       continue
@@ -462,11 +461,11 @@ def _modified_restype_protein_unknown(
     batch: af3_features.BatchDict, fold_input: folding_input.Input
 ) -> af3_features.BatchDict:
   """Keep canonical residue types for explicit overrides and model-only aliases."""
-  asym = np.asarray(batch['asym_id']).reshape(-1)
+  chain_ids = af3_features.token_chain_ids(batch)
   resi = np.asarray(batch['residue_index']).reshape(-1)
   aatype = np.array(batch['aatype'])
   aliases = dict(fold_input.residue_type_aliases)
-  for index, chain in enumerate(fold_input.chains):
+  for chain in fold_input.chains:
     mods = (getattr(chain, 'ptms', None)
             or getattr(chain, 'modifications', None) or ())
     numbering = (fold_input.residue_numbering or {}).get(chain.id)
@@ -475,7 +474,7 @@ def _modified_restype_protein_unknown(
       restype = residue_names.POLYMER_TYPES_ORDER_WITH_UNKNOWN_AND_GAP.get(
           aliases.get(_code, _code), 20
       )
-      aatype[(asym == index + 1) & (resi == rid)] = restype
+      aatype[(chain_ids == chain.id) & (resi == rid)] = restype
   batch['aatype'] = aatype
   return batch
 

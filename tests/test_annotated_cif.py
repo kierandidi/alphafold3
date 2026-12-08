@@ -4,6 +4,7 @@
 import datetime
 import io
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -316,8 +317,9 @@ def test_glycan_linked_asn_keeps_template_identity_and_selection(tmp_path, with_
 
 @pytest.mark.parametrize("numbering", [None, (135, 143), (2, 143)])
 @pytest.mark.parametrize("missing_cb", [False, True])
+@pytest.mark.parametrize("reverse_input", [False, True])
 def test_modified_template_uses_residue_ids_without_changing_other_masks(
-    numbering, missing_cb
+    numbering, missing_cb, reverse_input
 ):
     residues = []
     for i, code in enumerate(("ALA", "SEP"), 1):
@@ -350,7 +352,13 @@ def test_modified_template_uses_residue_ids_without_changing_other_masks(
         residue_numbering=None if numbering is None else {"A": numbering},
     )
     r0, r1 = numbering or (1, 2)
+    if reverse_input:
+        fold_input = folding_input.Input(
+            name=fold_input.name, rng_seeds=fold_input.rng_seeds,
+            chains=tuple(reversed(fold_input.chains)), residue_numbering=fold_input.residue_numbering,
+        )
     batch = {
+        "token_atoms_layout": np.array(SimpleNamespace(chain_id=np.array(["A", "A", "A", "A", "B", ""])[:, None])),
         "asym_id": np.array([2, 2, 2, 2, 1, 0]),
         "residue_index": np.array([r0, r1, r1, 99, r1, 0]),
         "template_aatype": np.zeros((2, 6), dtype=np.int32),
@@ -500,7 +508,8 @@ def test_canonical_inter_chain_bond_reaches_prepared_and_native_inputs(
         ("rna", "OMG", "UNK"),
     ],
 )
-def test_openbind_explicit_canonical_restypes(polymer, code, expected):
+@pytest.mark.parametrize("preceding_ligand", [False, True])
+def test_openbind_explicit_canonical_restypes(polymer, code, expected, preceding_ligand):
     classes = {
         "protein": folding_input.ProteinChain,
         "dna": folding_input.DnaChain,
@@ -511,7 +520,7 @@ def test_openbind_explicit_canonical_restypes(polymer, code, expected):
         **{"ptms" if polymer == "protein" else "modifications": [(code, 2)]},
     )
     fold_input = folding_input.Input(
-        name="canonical_override", chains=[chain], rng_seeds=[1],
+        name="canonical_override", chains=([folding_input.Ligand(id="B", ccd_ids=("CA",))] if preceding_ligand else []) + [chain], rng_seeds=[1],
         residue_numbering={"A": [3, 6, 9]},
     ).fill_missing_fields()
     batch = featurise_input(
@@ -525,6 +534,28 @@ def test_openbind_explicit_canonical_restypes(polymer, code, expected):
         batch["aatype"][selected],
         residue_names.POLYMER_TYPES_ORDER_WITH_UNKNOWN_AND_GAP[expected],
     )
+
+
+@pytest.mark.parametrize("reverse_input", [False, True])
+def test_openbind_paired_query_follows_chain_identity(reverse_input):
+    from alphafold3.model import features
+
+    chains = [
+        folding_input.ProteinChain(id="A", sequence="AGA", paired_msa=">query\nAGA\n>paired\nA-A\n"),
+        folding_input.ProteinChain(id="B", sequence="SSS"),
+    ]
+    fixed = folding_input.Input(
+        name="paired_chain_order", rng_seeds=(1,), chains=chains[::-1] if reverse_input else chains,
+    ).fill_missing_fields()
+    batch = featurise_input(fixed, chemical_components.Ccd(), buckets=(32,),
+        ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+        of3_weights=True, openbind0=True)[0]
+    layout = features._unwrap(batch["token_atoms_layout"])
+    first, second = layout.chain_id[:, 0] == "A", layout.chain_id[:, 0] == "B"
+    assert first.sum() == second.sum() == 3
+    np.testing.assert_array_equal(batch["msa"][1, first], batch["msa"][0, first])
+    gap = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index(residue_names.GAP)
+    np.testing.assert_array_equal(batch["msa"][1, second], gap)
 
 
 @pytest.mark.parametrize('openbind0', [False, True])

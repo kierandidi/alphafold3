@@ -15,6 +15,7 @@ AF3 takes a template as given: the mmCIF and the query->template index map. Open
 import dataclasses
 import re
 
+from alphafold3.model import features
 import numpy as np
 
 _STANDARD_AA = frozenset((
@@ -71,10 +72,10 @@ def unknown_restype_templates(batch, fold_input):
   aatype = np.array(batch['template_aatype'])
   pos = np.array(batch['template_atom_positions'])
   mask = np.array(batch['template_atom_mask'])
-  asym = np.asarray(batch['asym_id']).reshape(-1)
+  chain_ids = features.token_chain_ids(batch)
   resi = np.asarray(batch['residue_index']).reshape(-1)
   atom37 = [atom_types.ATOM37_ORDER[n] for n in ('N', 'CA', 'C', 'CB')]
-  for ci, chain in enumerate(fold_input.chains):
+  for chain in fold_input.chains:
     if not isinstance(chain, fi.ProteinChain) or not chain.templates:
       continue
     numbering = (fold_input.residue_numbering or {}).get(chain.id)
@@ -89,7 +90,7 @@ def unknown_restype_templates(batch, fold_input):
         # Template maps use sequence ordinals; token features retain the input's
         # residue IDs, which need not start at 1 or be contiguous after cropping.
         res_id = numbering[q] if numbering is not None else q + 1
-        tok = np.nonzero((asym == ci + 1) & (resi == res_id))[0]
+        tok = np.nonzero((chain_ids == chain.id) & (resi == res_id))[0]
         have = arrays.atom_mask[j][atom37] > 0
         pos[k, tok] = 0
         mask[k, tok] = 0
