@@ -1039,7 +1039,7 @@ def test_unresolved_disulfide_endpoint_keeps_declared_links(tmp_path, openbind0,
     atom_array_to_file(atoms, path, config=CIFWriteConfig(
         include_entity_categories=True, extra_categories=explicit_bond_categories(atoms)))
     result = annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
-    assert result.protein_chains[0].sequence == "CC"
+    assert result.protein_chains[0]._sequence == "CC"
     assert (("A", numbering[0], "SG"), ("A", numbering[1], "SG")) in result.bonded_atom_pairs
     assert (("A", numbering[0], "C"), ("A", numbering[1], "N")) in result.bonded_atom_pairs
     restored = folding_input.Input.from_json(result.to_json())
