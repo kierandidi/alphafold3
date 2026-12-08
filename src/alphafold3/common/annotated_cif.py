@@ -202,7 +202,7 @@ def _amide_leaving_atom(atoms: AtomArray, carbon: int, nitrogen: int) -> str | N
 def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> AtomArray:
     """Assign custom CCD codes to linked products requiring atom-level representation.
 
-    Both families need reacted amides; OpenBind also needs ligand links and disulfides.
+    Both families need reacted amides; OpenBind also needs explicit nonbackbone links.
     """
     if atom_array.bonds is None:
         return atom_array
@@ -219,10 +219,16 @@ def _atomize_linked_residues(atom_array: AtomArray, *, ligand_bonds: bool) -> At
         ):
             targets.update((str(atom_array.chain_id[k]), int(atom_array.res_id[k]))
                            for k in (i, j) if atom_array.res_name[k] in STANDARD_AA)
-        if ligand_bonds and bond_type == 1 and all(
-            atom_array.res_name[k] == "CYS" and atom_array.atom_name[k] == "SG" for k in (i, j)
-        ):
-            targets.update((str(atom_array.chain_id[k]), int(atom_array.res_id[k])) for k in (i, j))
+        if ligand_bonds and bond_type == 1:
+            left, right = sorted((i, j), key=positions.__getitem__)
+            peptide = (
+                atom_array.chain_id[left] == atom_array.chain_id[right]
+                and positions[right] == positions[left] + 1
+                and (atom_array.atom_name[left], atom_array.atom_name[right]) == ("C", "N")
+            )
+            if not peptide:
+                targets.update((str(atom_array.chain_id[k]), int(atom_array.res_id[k]))
+                               for k in (i, j) if atom_array.res_name[k] in STANDARD_AA)
         if not ligand_bonds or is_polymer[i] == is_polymer[j]:
             continue
         polymer_idx = i if is_polymer[i] else j

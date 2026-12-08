@@ -421,6 +421,7 @@ def test_declared_backbone_bond_survives_numbering_gaps(
     assert loaded.bonds.as_set() == original.bonds.as_set()
 
 
+
 @pytest.mark.parametrize("openbind0", [False, True])
 def test_canonical_inter_chain_bond_reaches_prepared_and_native_inputs(
     tmp_path, openbind0
@@ -469,6 +470,18 @@ def test_canonical_inter_chain_bond_reaches_prepared_and_native_inputs(
     original = parse(source, config=config)["asym_unit"][0]
     loaded = parse(prepared, config=config)["asym_unit"][0]
     assert loaded.bonds.as_set() == original.bonds.as_set()
+    if openbind0:
+        from alphafold3.model import features
+        batch = featurise_input(result, chemical_components.Ccd(user_ccd=result.user_ccd), buckets=(32,),
+            ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
+            of3_weights=True, openbind0=True)[0]
+        layout = features._unwrap(batch["token_atoms_layout"])
+        tokens = [np.flatnonzero(np.any((layout.chain_id == chain) & (layout.atom_name == atom)
+                                       & batch["pred_dense_atom_mask"], axis=1)).item()
+                  for chain, atom in [("A", "C"), ("B", "N")]]
+        valid = batch["tokens_to_ligand_ligand_bonds:gather_mask"].all(axis=1)
+        pairs = batch["tokens_to_ligand_ligand_bonds:gather_idxs"][valid]
+        assert frozenset(tokens) in {frozenset(pair) for pair in pairs}
 
 
 @pytest.mark.parametrize(
@@ -1329,6 +1342,13 @@ def test_modified_polymer_retains_nonleaving_oxt(tmp_path, openbind0):
     layout = features._unwrap(batch["token_atoms_layout"])
     names = set(layout.atom_name[batch["pred_dense_atom_mask"] & (layout.res_id == 1)])
     assert names == set(pieces[0].atom_name)
+    if openbind0:
+        tokens = [np.flatnonzero(np.any((layout.res_id == position) & (layout.atom_name == name)
+                                       & batch["pred_dense_atom_mask"], axis=1)).item()
+                  for position, name in [(1, "CG"), (2, "N")]]
+        valid = batch["tokens_to_ligand_ligand_bonds:gather_mask"].all(axis=1)
+        pairs = batch["tokens_to_ligand_ligand_bonds:gather_idxs"][valid]
+        assert frozenset(tokens) in {frozenset(pair) for pair in pairs}
 
 
 @pytest.mark.parametrize("openbind0", [False, True])
