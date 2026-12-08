@@ -1347,10 +1347,10 @@ def test_fixed_selenomethionine_keeps_selenium(tmp_path, openbind0):
     layout = features._unwrap(batch["token_atoms_layout"])
     selenium = (layout.atom_name == "SE") & batch["pred_dense_atom_mask"]
     assert selenium.sum() == 1
-    # Original OpenFold3 native Query atomizes preserved MSE; AF3 keeps its convention.
+    # Preserved selenium needs atom tokens; the default reader still normalizes MSE.
     mse_atoms = (layout.res_name == "MSE") & batch["pred_dense_atom_mask"]
-    assert np.count_nonzero(mse_atoms.any(axis=1)) == (8 if openbind0 else 1)
-    assert int(batch["seq_mask"].sum()) == (10 if openbind0 else 3)
+    assert np.count_nonzero(mse_atoms.any(axis=1)) == 8
+    assert int(batch["seq_mask"].sum()) == 10
     np.testing.assert_array_equal(batch["ref_element"][selenium], [34])
     assert not ((layout.atom_name == "SD") & batch["pred_dense_atom_mask"]).any()
     default = folding_input.Input.from_mmcif(path.read_text(), ccd=ccd)
