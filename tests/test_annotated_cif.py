@@ -1039,7 +1039,7 @@ def test_unresolved_disulfide_endpoint_keeps_declared_links(tmp_path, openbind0,
     atom_array_to_file(atoms, path, config=CIFWriteConfig(
         include_entity_categories=True, extra_categories=explicit_bond_categories(atoms)))
     result = annotated_cif_to_input(path, openbind0=openbind0, rng_seeds=(1,))
-    assert result.protein_chains[0].sequence == "CC"
+    assert result.protein_chains[0]._sequence == "CC"
     assert (("A", numbering[0], "SG"), ("A", numbering[1], "SG")) in result.bonded_atom_pairs
     assert (("A", numbering[0], "C"), ("A", numbering[1], "N")) in result.bonded_atom_pairs
     restored = folding_input.Input.from_json(result.to_json())
@@ -1048,6 +1048,19 @@ def test_unresolved_disulfide_endpoint_keeps_declared_links(tmp_path, openbind0,
         ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
         of3_weights=openbind0, openbind0=openbind0)[0]
     assert int(batch["pred_dense_atom_mask"].sum()) == (12 if openbind0 else 13)
+    if openbind0:
+        from alphafold3.model import features
+        layout = features._unwrap(batch["token_atoms_layout"])
+        sulfur_tokens = np.flatnonzero(layout.atom_name[:, 0] == "SG")
+        assert len(sulfur_tokens) == 2
+        valid = batch["tokens_to_ligand_ligand_bonds:gather_mask"].all(axis=1)
+        pairs = {tuple(sorted(pair)) for pair in batch["tokens_to_ligand_ligand_bonds:gather_idxs"][valid]}
+        assert tuple(sulfur_tokens) in pairs
+        cysteine = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index("CYS")
+        active = batch["seq_mask"].astype(bool)
+        np.testing.assert_array_equal(batch["aatype"][active], cysteine)
+        np.testing.assert_array_equal(batch["msa"][0, active], cysteine)
+        np.testing.assert_allclose(batch["profile"][active, cysteine], 1)
 
 
 @pytest.mark.parametrize("openbind0", [False, True])
