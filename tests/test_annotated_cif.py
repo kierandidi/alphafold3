@@ -2,6 +2,7 @@
 """The CIF adapter runs independently of RFD4 and the inference runner."""
 
 import datetime
+import dataclasses
 import io
 import sys
 from types import SimpleNamespace
@@ -230,7 +231,8 @@ def test_sparse_template_mask_survives_openbind_alignment(tmp_path, selected_res
 
 
 @pytest.mark.parametrize("with_msa", [False, True])
-def test_glycan_linked_asn_keeps_template_identity_and_selection(tmp_path, with_msa):
+@pytest.mark.parametrize("reverse_chains", [False, True])
+def test_glycan_linked_asn_keeps_template_identity_and_selection(tmp_path, with_msa, reverse_chains):
     residues = []
     for code, chain_id, res_id in (
         ("ALA", "A", 135),
@@ -270,6 +272,8 @@ def test_glycan_linked_asn_keeps_template_identity_and_selection(tmp_path, with_
         ),
     )
     result = annotated_cif_to_input(path, openbind0=True, prepared_path=prepared)
+    if reverse_chains:
+        result = dataclasses.replace(result, chains=tuple(reversed(result.chains)))
     (chain,) = result.protein_chains
     assert list(result.residue_numbering["A"]) == [135, 136, 137, 138, 143]
     assert chain.ptms[0][0].startswith("L:")  # Model atomization is retained.
@@ -283,12 +287,12 @@ def test_glycan_linked_asn_keeps_template_identity_and_selection(tmp_path, with_
         of3_weights=True,
         openbind0=True,
     )[0]
-    selected_tokens = (batch["asym_id"] == 1) & (batch["residue_index"] == 143)
+    selected_tokens = batch["is_protein"].astype(bool) & (batch["residue_index"] == 143)
     asn = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index("ASN")
     assert selected_tokens.sum() == 8
     np.testing.assert_array_equal(batch["aatype"][selected_tokens], asn)
     np.testing.assert_array_equal(
-        batch["aatype"][(batch["asym_id"] == 1) & (batch["residue_index"] == 135)], 0
+        batch["aatype"][batch["is_protein"].astype(bool) & (batch["residue_index"] == 135)], 0
     )
     np.testing.assert_array_equal(batch["msa"][0, selected_tokens], asn)
     np.testing.assert_allclose(
@@ -541,8 +545,8 @@ def test_openbind_paired_query_follows_chain_identity(reverse_input):
     from alphafold3.model import features
 
     chains = [
-        folding_input.ProteinChain(id="A", sequence="AGA", paired_msa=">query\nAGA\n>paired\nA-A\n"),
-        folding_input.ProteinChain(id="B", sequence="SSS"),
+        folding_input.ProteinChain(id="A", sequence="AGA", ptms=(), paired_msa=">query\nAGA\n>paired\nA-A\n"),
+        folding_input.ProteinChain(id="B", sequence="SSS", ptms=()),
     ]
     fixed = folding_input.Input(
         name="paired_chain_order", rng_seeds=(1,), chains=chains[::-1] if reverse_input else chains,
