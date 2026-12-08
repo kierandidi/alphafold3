@@ -110,6 +110,11 @@ def _unwrap(obj):
     return obj
 
 
+def token_chain_ids(batch: BatchDict) -> np.ndarray:
+  """Return chain names in padded token order from the actual atom layout."""
+  return np.asarray(_unwrap(batch['token_atoms_layout']).chain_id)[:, 0]
+
+
 @dataclasses.dataclass(frozen=True)
 class Chains:
   chain_id: np.ndarray
