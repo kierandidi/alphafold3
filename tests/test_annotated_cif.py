@@ -1048,6 +1048,14 @@ def test_unresolved_disulfide_endpoint_keeps_declared_links(tmp_path, openbind0,
         ref_max_modified_date=datetime.date(2021, 9, 30), fix_standalone_glycans=True,
         of3_weights=openbind0, openbind0=openbind0)[0]
     assert int(batch["pred_dense_atom_mask"].sum()) == (12 if openbind0 else 13)
+    if openbind0:
+        from alphafold3.model import features
+        layout = features._unwrap(batch["token_atoms_layout"])
+        sulfur_tokens = np.flatnonzero(layout.atom_name[:, 0] == "SG")
+        assert len(sulfur_tokens) == 2
+        valid = batch["tokens_to_ligand_ligand_bonds:gather_mask"].all(axis=1)
+        pairs = {tuple(sorted(pair)) for pair in batch["tokens_to_ligand_ligand_bonds:gather_idxs"][valid]}
+        assert tuple(sulfur_tokens) in pairs
 
 
 @pytest.mark.parametrize("openbind0", [False, True])
