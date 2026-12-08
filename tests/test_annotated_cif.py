@@ -1056,6 +1056,11 @@ def test_unresolved_disulfide_endpoint_keeps_declared_links(tmp_path, openbind0,
         valid = batch["tokens_to_ligand_ligand_bonds:gather_mask"].all(axis=1)
         pairs = {tuple(sorted(pair)) for pair in batch["tokens_to_ligand_ligand_bonds:gather_idxs"][valid]}
         assert tuple(sulfur_tokens) in pairs
+        cysteine = residue_names.POLYMER_TYPES_WITH_UNKNOWN_AND_GAP.index("CYS")
+        active = batch["seq_mask"].astype(bool)
+        np.testing.assert_array_equal(batch["aatype"][active], cysteine)
+        np.testing.assert_array_equal(batch["msa"][0, active], cysteine)
+        np.testing.assert_allclose(batch["profile"][active, cysteine], 1)
 
 
 @pytest.mark.parametrize("openbind0", [False, True])
