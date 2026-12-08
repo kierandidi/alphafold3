@@ -371,6 +371,7 @@ class WholePdbPipeline:
             max_atoms_per_token=self._config.max_atoms_per_token,
             flatten_non_standard_residues=self._config.flatten_non_standard_residues,
             logging_name=logging_name,
+            flatten_mse=True,
         )
     )
     total_tokens = len(all_tokens.atom_name)

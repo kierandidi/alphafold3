@@ -1316,3 +1316,42 @@ def test_modified_polymer_retains_nonleaving_oxt(tmp_path, openbind0):
     layout = features._unwrap(batch["token_atoms_layout"])
     names = set(layout.atom_name[batch["pred_dense_atom_mask"] & (layout.res_id == 1)])
     assert names == set(pieces[0].atom_name)
+
+
+@pytest.mark.parametrize("openbind0", [False, True])
+def test_fixed_selenomethionine_keeps_selenium(tmp_path, openbind0):
+    parts = []
+    for index, code in enumerate(("ALA", "MSE", "ALA"), 1):
+        part = residue(code)
+        part = part[(part.element != "H") & (part.atom_name != "OXT")]
+        part.chain_id[:] = "A"
+        part.res_id[:] = index
+        parts.append(part)
+    atoms = concatenate(parts)
+    atoms.set_annotation("occupancy", np.ones(len(atoms)))
+    atoms.set_annotation("b_factor", np.zeros(len(atoms)))
+    path = tmp_path / "mse.cif"
+    atom_array_to_file(
+        atoms, path, config=CIFWriteConfig(include_entity_categories=True)
+    )
+    fixed = annotated_cif_to_input(path, rng_seeds=(1,), openbind0=openbind0)
+    assert fixed.protein_chains[0].ptms == (("MSE", 2),)
+    ccd = chemical_components.Ccd(user_ccd=fixed.user_ccd)
+    from alphafold3.model import features
+
+    batch = featurise_input(
+        fixed, ccd, buckets=(32,),
+        ref_max_modified_date=datetime.date(2021, 9, 30),
+        fix_standalone_glycans=True, of3_weights=openbind0, openbind0=openbind0,
+    )[0]
+    layout = features._unwrap(batch["token_atoms_layout"])
+    selenium = (layout.atom_name == "SE") & batch["pred_dense_atom_mask"]
+    assert selenium.sum() == 1
+    # Preserved selenium needs atom tokens; the default reader still normalizes MSE.
+    mse_atoms = (layout.res_name == "MSE") & batch["pred_dense_atom_mask"]
+    assert np.count_nonzero(mse_atoms.any(axis=1)) == 8
+    assert int(batch["seq_mask"].sum()) == 10
+    np.testing.assert_array_equal(batch["ref_element"][selenium], [34])
+    assert not ((layout.atom_name == "SD") & batch["pred_dense_atom_mask"]).any()
+    default = folding_input.Input.from_mmcif(path.read_text(), ccd=ccd)
+    assert default.protein_chains[0].ptms == ()
